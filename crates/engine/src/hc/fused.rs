@@ -97,6 +97,8 @@ pub struct HcShape {
     /// ([`Hc::record_mix`], [`Hc::record_combine`]), column by column. Not the same bits as the fused
     /// forms (another order of the sums); both match the CPU reference (`--test hc`).
     pub plain: bool,
+    /// `AMD_ENGINE_HC_UP_Q8_FAST=1` (opt-in, default off): POS=16 full-occupancy Q8_0 part B.
+    pub up_q8_fast: bool,
 }
 
 impl HcShape {
@@ -105,6 +107,7 @@ impl HcShape {
         down_rpg: 4,
         down_g: 44,
         plain: false,
+        up_q8_fast: false,
     };
 
     /// The defaults with the environment's overrides, read once per process.
@@ -122,6 +125,7 @@ impl HcShape {
                 down_rpg: num("HC_DOWN_RPG", d.down_rpg),
                 down_g: num("HC_DOWN_G", d.down_g),
                 plain: std::env::var("HC_PLAIN").is_ok_and(|v| v != "0"),
+                up_q8_fast: std::env::var("AMD_ENGINE_HC_UP_Q8_FAST").as_deref() == Ok("1"),
             };
             s.check();
             s
@@ -181,6 +185,7 @@ impl HcFused {
             (true, GgmlType::BF16) => ("hc_down_bf16", kernels::HC_DOWN_BF16, 512),
             (false, GgmlType::Q6_K) if sh.xp => ("xp_hc_up_q6_k", kernels::XP_HC_UP_Q6_K, 256),
             (false, GgmlType::Q6_K) => ("hc_up_q6_k", kernels::HC_UP_Q6_K, 256),
+            (false, GgmlType::Q8_0) if sh.up_q8_fast => ("hc_up_q8_0_fast", kernels::HC_UP_Q8_0_FAST, 256),
             (false, GgmlType::Q8_0) => ("hc_up_q8_0", kernels::HC_UP_Q8_0, 256),
             (false, GgmlType::Q5_K) => ("hc_up_q5_k", kernels::HC_UP_Q5_K, 256),
             (false, GgmlType::Q4_K) => ("hc_up_q4_k", kernels::HC_UP_Q4_K, 256),
@@ -332,7 +337,7 @@ impl HcFused {
             kern,
             // hc_up_q6_k.comp takes 16 positions per workgroup, inc/hc_up.glsl UP_POS
             [
-                2048 / if w.up_ty == GgmlType::Q6_K {
+                2048 / if w.up_ty == GgmlType::Q6_K || (w.up_ty == GgmlType::Q8_0 && self.shape.up_q8_fast) {
                     16
                 } else {
                     UP_POS

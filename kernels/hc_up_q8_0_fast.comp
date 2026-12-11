@@ -1,0 +1,102 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Fast fused HC mixer part B for Q8_0 up weights (AMD_ENGINE_HC_UP_Q8_FAST=1, opt-in).
+// Same inputs, outputs, and bit-exact arithmetic as hc_up_q8_0.comp (inc/hc_up.glsl + inc/unit_q8_0.glsl),
+// but POS = 16 (64 rows/WG, 128 WGs instead of 512): since Q8_0 K=256 has 4 units (LPR=4), 256/4 = 64
+// rows fit in one workgroup with 100% thread utilization (vs 25% in POS=4 inc/hc_up.glsl where 192/256
+// threads sat idle). Weight loads and epilogue inputs are issued before waiting for `lo` in LDS.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+#define POS 16u
+layout(constant_id = 0) const uint LPR = 4;   // unused (always 4 for Q8_0 K=256; kept for spec layout)
+layout(constant_id = 1) const uint NCOL = 1;
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf fin;      // f32[264] from part A: lo[256] | inj[4] | scale[4]
+    uint64_t w;      // up rows (8192), K = 256 (Q8_0: 272 B/row = 4 units * 68 B)
+    F32Buf res;      // f32[8192] residual in
+    F32Buf outv;     // f32[2048] or 0
+    F32Buf inj;      // f32[4] inject logits of outv
+    F32Buf gamma;    // f32[8192]
+    uint64_t pad0;
+    F32Buf res_out;  // out f32[8192]
+    F32Buf mixed;    // out f32[2048]
+    F32Buf inj_out;  // out f32[4], or 0 (final mixer)
+    uint row_bytes;
+    uint units;      // 4
+    uint rows_down;  // 256 + n_inj
+    uint pad;
+} p;
+shared vec4 lo[NCOL * 64];
+shared float gs[NCOL * 4 * POS];
+
+void main() {
+    uint t = gl_LocalInvocationIndex, i0 = gl_WorkGroupID.x * POS;
+    uint R = p.rows_down;
+    // 1. Load lo[NCOL][256] into LDS and copy inj_out on WG 0.
+    [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+        lo[col * 64u + (t >> 2)][t & 3u] = p.fin.v[col * 264u + t];
+        if (gl_WorkGroupID.x == 0u && t < R - 256u && uint64_t(p.inj_out) != 0ul)
+            p.inj_out.v[4u * col + t] = p.fin.v[col * 264u + 256u + t];
+    }
+    // 2. Overlap global Q8_0 weight loads (17 aligned u32 = 2 blocks = 64 weights) for all 64 rows!
+    uint lane = t & 3u;
+    uint q = t >> 2;                             // 0..63 -> 100% of 256 threads active
+    uint row = (q / POS) * 2048u + i0 + (q % POS);
+    W32 wb = W32(p.w + uint64_t(row) * uint64_t(p.row_bytes) + uint64_t(68u * lane));
+    uint qw[17];
+    [[unroll]] for (uint i = 0u; i < 17u; i++) qw[i] = wb.v[i];
+
+    // Also overlap epilogue reads before barrier (safe: lanes past epilogue read col 0).
+    bool comb = uint64_t(p.outv) != 0ul;
+    uint ecol = t < 4u * POS * NCOL ? t / (4u * POS) : 0u;
+    uint epos = (t / 4u) % POS, es = t & 3u, ei = i0 + epos;
+    uint ek = 2048u * es + ei;
+    float er = p.res.v[8192u * ecol + ek];
+    float eo = (comb ? p.outv : p.res).v[comb ? 2048u * ecol + ei : ek];
+    float einj = (comb ? p.inj : p.res).v[comb ? 4u * ecol + es : ek];
+    float esc = p.fin.v[ecol * 264u + 260u + es];
+    float egm = p.gamma.v[ek];
+
+    barrier();
+
+    // 3. Exact unit_q8_0.glsl dot product across all NCOL columns.
+    float acc[NCOL];
+    [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] = 0.0;
+    [[unroll]] for (uint b = 0u; b < 2u; b++) {
+        uint base = 34u * b;
+        float d = unpackHalf2x16(base == 0u ? qw[0] : (qw[8] >> 16)).x;
+        float s[NCOL];
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] = 0.0;
+        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+            vec4 wv;
+            [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                uint byte = base + 2u + 4u * g + e;
+                wv[e] = float(bitfieldExtract(int(qw[byte >> 2]), int(8u * (byte & 3u)), 8));
+            }
+            uint li = 16u * lane + 8u * b + g;
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+        }
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d * s[col];
+    }
+    [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+        float a = acc[col];
+        a += subgroupShuffleXor(a, 2u);
+        a += subgroupShuffleXor(a, 1u);
+        if (lane == 0u) gs[col * 4u * POS + q] = a;
+    }
+    barrier();
+
+    // 4. Exact epilogue (matches inc/hc_up.glsl bit-for-bit).
+    if (t < 4u * POS * NCOL) {
+        float r = er;
+        if (comb) r += eo * (2.0 * (1.0 / (1.0 + exp(-einj))));
+        p.res_out.v[8192u * ecol + ek] = r;
+        float xn = r * esc * egm;
+        float a = xn * (1.0 / (1.0 + exp(-gs[ecol * 4u * POS + es * POS + epos])));
+        float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
+        if (es == 0u) p.mixed.v[2048u * ecol + ei] = (((a + a1) + a2) + a3) / 4.0;
+    }
+}
