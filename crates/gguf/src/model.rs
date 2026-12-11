@@ -34,13 +34,18 @@ pub fn shard_paths(path: &Path) -> Vec<PathBuf> {
 impl Model {
     /// Open a model from any of its shard paths.
     pub fn open(path: impl AsRef<Path>) -> Result<Model> {
-        let paths = shard_paths(path.as_ref());
+        let ple_override = std::env::var_os("AMD_ENGINE_PLE").filter(|v| !v.is_empty());
+        let paths = if let Some(ref ple) = ple_override {
+            vec![path.as_ref().to_path_buf(), PathBuf::from(ple)]
+        } else {
+            shard_paths(path.as_ref())
+        };
         let files = paths
             .iter()
             .enumerate()
             .map(|(i, p)| GgufFile::open(p, i))
             .collect::<Result<Vec<_>>>()?;
-        if files.len() > 1 {
+        if files.len() > 1 && ple_override.is_none() {
             let count = files[0].kv.get("split.count").and_then(Value::as_u64);
             if count != Some(files.len() as u64) {
                 return bad(format!(

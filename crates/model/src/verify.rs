@@ -92,7 +92,13 @@ pub fn check(m: &Model) -> Result<()> {
         )));
     }
     let have = census(m);
-    if have != CENSUS {
+    let mut census_q8_ple = CENSUS.to_vec();
+    census_q8_ple[1] = (GgmlType::Q8_0, 303);
+    census_q8_ple.pop(); // drop IQ4_NL
+    let ok_ple_q8 = std::env::var_os("AMD_ENGINE_PLE").is_some_and(|v| !v.is_empty())
+        && have == census_q8_ple
+        && m.tensor("per_layer_token_embd.weight").is_some_and(|t| t.ty == GgmlType::Q8_0);
+    if have != CENSUS && !ok_ple_q8 {
         return Err(Error(format!(
             "{not_it}: its tensors are {}, expected {}",
             spell(&have),
