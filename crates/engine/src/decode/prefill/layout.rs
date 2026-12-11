@@ -159,7 +159,7 @@ pub(super) fn attn_s(base: u64, t: u64, ctx: u32) -> (AttnS, u64) {
     let vf = kv.take(t * 512 * 4);
     let ikf = kv.take(t * 128 * 4);
     let iqf = kv.take(t * 512 * 4);
-    let round = b.take((rb * (ctx as u64 / 4) * 4).max(rb * 16 * N_CHUNKS as u64 * 258 * 4));
+    let round = b.take((rb * crate::attn::score_stride(ctx) as u64 * 4).max(rb * 16 * N_CHUNKS as u64 * 258 * 4));
     // Prep consumes the K/V and indexer projections before any round writes o.
     // The final pack can reuse qf. Each round consumes score before writing part.
     let s = AttnS {

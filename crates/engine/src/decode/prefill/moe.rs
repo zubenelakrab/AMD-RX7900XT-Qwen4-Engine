@@ -224,6 +224,7 @@ impl<'g> Decoder<'g> {
                     c_stride: rows,
                     pad: 0,
                     b_lo,
+                    lut: pf.gemm.iq_lut_addr(),
                 },
             )
         };

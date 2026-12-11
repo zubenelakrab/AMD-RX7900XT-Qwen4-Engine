@@ -9,7 +9,7 @@
 //! with window columns).
 
 use gguf::{GgmlType, Model, TensorInfo};
-use gpu::{Args, Gpu, Kernel, Recorder, Result, kernels};
+use gpu::{Args, Buffer, Gpu, Heap, Kernel, Recorder, Result, Staging, kernels};
 use rayon::prelude::*;
 
 mod reference;
@@ -43,10 +43,11 @@ pub struct MvArgs {
     /// Floats between column inputs / outputs (multi-column calls).
     pub x_col: u32,
     pub y_col: u32,
+    pub lut: u64,
 }
 unsafe impl Args for MvArgs {}
 
-pub const TYPES: [GgmlType; 7] = [
+pub const TYPES: [GgmlType; 13] = [
     GgmlType::F32,
     GgmlType::BF16,
     GgmlType::Q8_0,
@@ -54,6 +55,12 @@ pub const TYPES: [GgmlType; 7] = [
     GgmlType::Q5_K,
     GgmlType::Q6_K,
     GgmlType::IQ4_XS,
+    GgmlType::IQ3_S,
+    GgmlType::IQ3_XXS,
+    GgmlType::IQ2_S,
+    GgmlType::IQ2_XS,
+    GgmlType::IQ2_XXS,
+    GgmlType::IQ1_M,
 ];
 
 /// Weights per unit for each type (one lane handles one unit at a time).
@@ -63,7 +70,14 @@ pub fn unit_weights(ty: GgmlType) -> u64 {
         GgmlType::BF16 => 8,
         GgmlType::Q8_0 => 64,
         GgmlType::Q4_K | GgmlType::Q5_K => 64,
-        GgmlType::Q6_K | GgmlType::IQ4_XS => 16,
+        GgmlType::Q6_K
+        | GgmlType::IQ4_XS
+        | GgmlType::IQ3_S
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ2_S
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ1_M => 16,
         t => panic!("matvec: type {t} not supported"),
     }
 }
@@ -170,16 +184,25 @@ pub struct MatVec {
     pub dense_rows: bool,
     /// Shape knobs of the kernels ([`Shapes::from_env`]; sweeps set them per call).
     pub shapes: Shapes,
+    /// Device buffer holding the 29,696-byte IQ1/IQ2/IQ3 lattice LUTs.
+    iq_lut: Buffer,
 }
 
 impl MatVec {
-    pub fn new(_gpu: &Gpu) -> Result<MatVec> {
+    pub fn new(gpu: &Gpu) -> Result<MatVec> {
+        let bytes = quant::iq_tables::vk_iq_grids_bytes();
+        let iq_lut = gpu.buffer(Heap::Device, bytes.len() as u64)?;
+        let mut st = Staging::new(gpu, 65536)?;
+        st.upload(gpu, &iq_lut, 0, &bytes)?;
+        st.flush(gpu)?;
+        st.destroy(gpu);
         Ok(MatVec {
             kernels: std::cell::RefCell::new(Vec::new()),
             lpr_override: None,
             rows_kernels: true,
             dense_rows: true,
             shapes: Shapes::from_env(),
+            iq_lut,
         })
     }
 
@@ -192,6 +215,12 @@ impl MatVec {
             GgmlType::Q5_K => ("mv_q5_k", kernels::MV_Q5_K),
             GgmlType::Q6_K => ("mv_q6_k", kernels::MV_Q6_K),
             GgmlType::IQ4_XS => ("mv_iq4_xs", kernels::MV_IQ4_XS),
+            GgmlType::IQ3_S => ("mv_iq3_s", kernels::MV_IQ3_S),
+            GgmlType::IQ3_XXS => ("mv_iq3_xxs", kernels::MV_IQ3_XXS),
+            GgmlType::IQ2_S => ("mv_iq2_s", kernels::MV_IQ2_S),
+            GgmlType::IQ2_XS => ("mv_iq2_xs", kernels::MV_IQ2_XS),
+            GgmlType::IQ2_XXS => ("mv_iq2_xxs", kernels::MV_IQ2_XXS),
+            GgmlType::IQ1_M => ("mv_iq1_m", kernels::MV_IQ1_M),
             t => panic!("matvec: type {t} not supported"),
         }
     }
@@ -280,6 +309,7 @@ impl MatVec {
                 y_stride: 0,
                 x_col: bt.x_col,
                 y_col: bt.y_col,
+                lut: self.iq_lut.addr,
             };
             r.dispatch(&ks[idx].1, [rows.div_ceil(rpg), 1, 1], &args);
             return;
@@ -320,6 +350,7 @@ impl MatVec {
                 y_stride: bt.y_stride,
                 x_col: bt.x_col,
                 y_col: bt.y_col,
+                lut: self.iq_lut.addr,
             };
             r.dispatch(&ks[idx].1, [rows.div_ceil(rpg), bt.slots, 1], &args);
             return;
@@ -381,6 +412,7 @@ impl MatVec {
             y_stride: bt.y_stride,
             x_col: bt.x_col,
             y_col: bt.y_col,
+                lut: self.iq_lut.addr,
         };
         r.dispatch(kern, [rows.div_ceil(rpw), bt.slots, 1], &args);
     }
@@ -389,5 +421,6 @@ impl MatVec {
         for (_, k) in self.kernels.into_inner() {
             gpu.destroy_kernel(k);
         }
+        gpu.free(self.iq_lut);
     }
 }

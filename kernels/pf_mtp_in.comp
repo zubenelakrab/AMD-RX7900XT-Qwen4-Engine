@@ -5,6 +5,7 @@
 // split FP16 tile order so the product can read them without a packing pass.
 #include "common.glsl"
 #include "f16split.glsl"
+layout(constant_id = 0) const uint EMB_BF16 = 0u;
 layout(local_size_x = 256) in;
 layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer H16 { float16_t v[]; };
 layout(push_constant, scalar) uniform P {
@@ -22,13 +23,13 @@ layout(push_constant, scalar) uniform P {
 #include "mtp_input.glsl"
 void main() {
     uint s = gl_WorkGroupID.x, token = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
-    uint64_t row = uint64_t(p.emb) + uint64_t(p.tok.v[token]) * 1408ul;
+    uint64_t row = uint64_t(p.emb) + uint64_t(p.tok.v[token]) * (EMB_BF16 != 0u ? 4096ul : 1408ul);
     F32Buf h = token == 0u ? p.first_h : F32Buf(uint64_t(p.h) + uint64_t(token - 1u) * 32768ul);
     float e[8], hv[8];
     float se = 0.0, sh = 0.0;
     [[unroll]] for (uint j = 0u; j < 8u; j++) {
         uint i = t + 256u * j;
-        e[j] = q5k(row, i);
+        e[j] = EMB_BF16 != 0u ? bf16_elem(row, i) : q5k(row, i);
         hv[j] = h.v[2048u * s + i];
         se += e[j] * e[j];
         sh += hv[j] * hv[j];

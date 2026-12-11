@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// y = W x for IQ1_M weights; decoder in inc/unit_iq1_m.glsl.
+#include "common.glsl"
+#include "matvec.glsl"
+#include "unit_iq1_m.glsl"

@@ -19,6 +19,7 @@ layout(push_constant, scalar) uniform P {
     uint kg;         // K / 16
     uint R;          // rows per tile
     uint split;      // 1: also write the lo tiles (inc/f16split.glsl) behind the hi tiles
+    uint64_t lut;      // vk_iq_grids BDA (0 if unused)
 } p;
 float wq[16];
 void w16(uint64_t ra, uint g);

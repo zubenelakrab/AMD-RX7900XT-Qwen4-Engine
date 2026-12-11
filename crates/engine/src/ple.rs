@@ -66,7 +66,8 @@ pub const STORE_BYTES: u64 = 4 * 8192 * 4;
 /// Device addresses of the token embedding and the layer-1 PLE weights.
 #[derive(Clone, Copy, Debug)]
 pub struct PleW {
-    /// Q5_K [2048 × 248320].
+    pub emb_ty: GgmlType,
+    /// Q5_K or BF16 [2048 × 248320].
     pub emb: u64,
     pub key_ty: GgmlType,
     /// 8192 × 2048
@@ -78,7 +79,8 @@ pub struct PleW {
     pub nk: u64,
     pub nq: u64,
     pub nc: u64,
-    /// f16 [8192 × 4]
+    pub conv_ty: GgmlType,
+    /// f16 or bf16 [8192 × 4]
     pub conv: u64,
 }
 
@@ -96,14 +98,18 @@ impl PleW {
             t("blk.1.ple_value.weight"),
             t("blk.1.ple_conv1d.weight"),
         );
-        assert_eq!(
-            (te.ty, te.dims.clone()),
-            (GgmlType::Q5_K, vec![2048, 248_320])
+        assert!(
+            matches!(te.ty, GgmlType::Q5_K | GgmlType::BF16) && te.dims == vec![2048, 248_320],
+            "token_embd.weight: {:?} {:?}", te.ty, te.dims
         );
         assert_eq!(pk.dims, vec![2048, 8192]);
         assert_eq!(pv.dims, vec![2048, 2048]);
-        assert_eq!((pc.ty, pc.dims.clone()), (GgmlType::F16, vec![4, 8192]));
+        assert!(
+            matches!(pc.ty, GgmlType::F16 | GgmlType::BF16) && pc.dims == vec![4, 8192],
+            "blk.1.ple_conv1d.weight: {:?} {:?}", pc.ty, pc.dims
+        );
         PleW {
+            emb_ty: te.ty,
             emb: te.addr,
             key_ty: pk.ty,
             key: pk.addr,
@@ -112,6 +118,7 @@ impl PleW {
             nk: f32t("blk.1.ple_norm_key.weight"),
             nq: f32t("blk.1.ple_norm_query.weight"),
             nc: f32t("blk.1.ple_norm_conv.weight"),
+            conv_ty: pc.ty,
             conv: pc.addr,
         }
     }
@@ -138,10 +145,16 @@ pub struct PleKernels {
 
 impl PleKernels {
     pub fn new(gpu: &Gpu) -> Result<PleKernels> {
+        Self::new_for(gpu, GgmlType::Q5_K, GgmlType::F16)
+    }
+
+    pub fn new_for(gpu: &Gpu, emb_ty: GgmlType, conv_ty: GgmlType) -> Result<PleKernels> {
+        let eb = u32::from(emb_ty == GgmlType::BF16);
+        let cb = u32::from(conv_ty == GgmlType::BF16);
         Ok(PleKernels {
-            embed: gpu.kernel("embed", kernels::EMBED, 32, &[])?,
-            mix: gpu.kernel("ple_mix", kernels::PLE_MIX, 32, &[])?,
-            mix_win: gpu.kernel("ple_mix_win", kernels::PLE_MIX_WIN, 32, &[])?,
+            embed: gpu.kernel("embed", kernels::EMBED, 32, &[eb])?,
+            mix: gpu.kernel("ple_mix", kernels::PLE_MIX, 32, &[cb])?,
+            mix_win: gpu.kernel("ple_mix_win", kernels::PLE_MIX_WIN, 32, &[cb])?,
         })
     }
 

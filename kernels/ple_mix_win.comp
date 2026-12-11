@@ -6,6 +6,7 @@
 // word 2 columns whose conv inputs sit in `store`), then computes this window's columns from
 // [history | x_0 .. x_cols-1] and leaves its own conv inputs in `store` for the next commit.
 #include "common.glsl"
+layout(constant_id = 0) const uint CW_BF16 = 0u;
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     U32Buf step;   // u32[2] = columns of the previous window to commit (0..4)
@@ -15,7 +16,7 @@ layout(push_constant, scalar) uniform P {
     F32Buf nk;     // f32[8192]
     F32Buf nq;
     F32Buf nc;
-    F16Buf cw;     // f16[4 × 8192], w[k + 4c]
+    U8Buf cw;     // f16[4 × 8192], w[k + 4c]
     F32Buf win;    // f32[9 × 8192] history of the committed sequence, oldest first
     F32Buf store;  // f32[4][8192] conv inputs, in = previous window, out = this window
     float eps;
@@ -30,6 +31,11 @@ float wg_sum(float v) {
     float t = 0.0;
     for (uint i = 0u; i < gl_NumSubgroups; i++) t += part[i];
     return t;
+}
+float cw_val(uint idx) {
+    uint o = idx * 2u;
+    uint h = uint(p.cw.v[o]) | (uint(p.cw.v[o + 1u]) << 8);
+    return CW_BF16 != 0u ? uintBitsToFloat(h << 16) : unpackHalf2x16(h).x;
 }
 void main() {
     uint base = gl_WorkGroupID.x * 2048u, t = gl_LocalInvocationIndex;
@@ -78,8 +84,8 @@ void main() {
             }
         }
         for (uint col = 0u; col < p.cols; col++) {
-            precise float y = float(p.cw.v[4u * c]) * s[col] + float(p.cw.v[4u * c + 1u]) * s[col + 3u]
-                    + float(p.cw.v[4u * c + 2u]) * s[col + 6u] + float(p.cw.v[4u * c + 3u]) * s[col + 9u];
+            precise float y = cw_val(4u * c) * s[col] + cw_val(4u * c + 1u) * s[col + 3u]
+                    + cw_val(4u * c + 2u) * s[col + 6u] + cw_val(4u * c + 3u) * s[col + 9u];
             precise float conv = y / (1.0 + exp(-y));
             p.res.v[8192u * col + c] += vs[col][j] + conv;
         }

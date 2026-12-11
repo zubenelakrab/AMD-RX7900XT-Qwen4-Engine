@@ -52,7 +52,7 @@ impl AttnKernels {
             self.hot,
             "kernels built for another ring size"
         );
-        let blocks = cache.ctx / 4;
+        let blocks = score_stride(cache.ctx);
         let proj = |r: &mut Recorder<'_>, m: &Mat, rows: u32, y: u64| {
             mv.record_batch(
                 r,
@@ -99,10 +99,11 @@ impl AttnKernels {
             },
         );
         r.barrier();
+        let real_blocks = cache.ctx / 4;
         let scan = if self.shallow() {
-            blocks.min(32768)
+            real_blocks.min(32768)
         } else {
-            blocks
+            real_blocks
         };
         let (iq, sc) = (s.iq, s.score);
         let st = step + STEP_POS;

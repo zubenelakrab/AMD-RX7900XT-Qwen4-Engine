@@ -5,6 +5,7 @@
 // cat is f32[4][4096], the input of the per-stream eh_proj mat-vec. tok is read from a u32 address
 // (the step buffer, or the previous draft's sampler output, so drafts chain without the host).
 #include "common.glsl"
+layout(constant_id = 0) const uint EMB_BF16 = 0u;
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     U32Buf tok;    // u32[1]
@@ -19,12 +20,12 @@ layout(push_constant, scalar) uniform P {
 #include "mtp_input.glsl"
 void main() {
     uint s = gl_WorkGroupID.x, t = gl_LocalInvocationIndex;
-    uint64_t row = uint64_t(p.emb) + uint64_t(p.tok.v[0]) * 1408ul;
+    uint64_t row = uint64_t(p.emb) + uint64_t(p.tok.v[0]) * (EMB_BF16 != 0u ? 4096ul : 1408ul);
     float e[8], hv[8];
     float se = 0.0, sh = 0.0;
     [[unroll]] for (uint j = 0u; j < 8u; j++) {
         uint i = t + 256u * j;
-        e[j] = q5k(row, i);
+        e[j] = EMB_BF16 != 0u ? bf16_elem(row, i) : q5k(row, i);
         hv[j] = p.h.v[2048u * s + i];
         se += e[j] * e[j];
         sh += hv[j] * hv[j];

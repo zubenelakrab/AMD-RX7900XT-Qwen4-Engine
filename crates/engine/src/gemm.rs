@@ -14,7 +14,7 @@
 //! operands; 0.9–1.7 ms with row-major operands (`--test gemm`).
 
 use gguf::GgmlType;
-use gpu::{Args, Gpu, Kernel, Recorder, Result, kernels};
+use gpu::{Args, Buffer, Gpu, Heap, Kernel, Recorder, Result, Staging, kernels};
 mod mul;
 
 /// Rows per weight tile and tokens per activation tile.
@@ -57,6 +57,7 @@ struct DqArgs {
     kg: u32,
     r: u32,
     split: u32,
+    lut: u64,
 }
 unsafe impl Args for DqArgs {}
 
@@ -175,6 +176,7 @@ pub struct Gemm {
     pub(crate) hi_only: std::cell::Cell<bool>,
     /// Form of the product kernel for the products recorded from here on.
     pub form: std::cell::Cell<Form>,
+    iq_lut: Buffer,
 }
 
 impl Gemm {
@@ -209,7 +211,37 @@ impl Gemm {
                 GgmlType::IQ4_XS,
                 gpu.kernel("dq_iq4_xs", kernels::DQ_IQ4_XS, 32, &[])?,
             ),
+            (
+                GgmlType::IQ3_S,
+                gpu.kernel("dq_iq3_s", kernels::DQ_IQ3_S, 32, &[])?,
+            ),
+            (
+                GgmlType::IQ3_XXS,
+                gpu.kernel("dq_iq3_xxs", kernels::DQ_IQ3_XXS, 32, &[])?,
+            ),
+            (
+                GgmlType::IQ2_S,
+                gpu.kernel("dq_iq2_s", kernels::DQ_IQ2_S, 32, &[])?,
+            ),
+            (
+                GgmlType::IQ2_XS,
+                gpu.kernel("dq_iq2_xs", kernels::DQ_IQ2_XS, 32, &[])?,
+            ),
+            (
+                GgmlType::IQ2_XXS,
+                gpu.kernel("dq_iq2_xxs", kernels::DQ_IQ2_XXS, 32, &[])?,
+            ),
+            (
+                GgmlType::IQ1_M,
+                gpu.kernel("dq_iq1_m", kernels::DQ_IQ1_M, 32, &[])?,
+            ),
         ];
+        let lut_bytes = quant::iq_tables::vk_iq_grids_bytes();
+        let iq_lut = gpu.buffer(Heap::Device, lut_bytes.len() as u64)?;
+        let mut st = Staging::new(gpu, 65536)?;
+        st.upload(gpu, &iq_lut, 0, &lut_bytes)?;
+        st.flush(gpu)?;
+        st.destroy(gpu);
         Ok(Gemm {
             dq,
             pack: gpu.kernel("pack16", kernels::PACK16, 32, &[])?,
@@ -219,7 +251,12 @@ impl Gemm {
             correction: std::cell::Cell::new(Correction::Both),
             hi_only: std::cell::Cell::new(false),
             form: std::cell::Cell::new(Form::default()),
+            iq_lut,
         })
+    }
+
+    pub fn iq_lut_addr(&self) -> u64 {
+        self.iq_lut.addr
     }
 
     /// Bytes of weight scratch a `rows × k` matrix needs (hi tiles, then lo tiles if split).
@@ -260,6 +297,7 @@ impl Gemm {
                 kg,
                 r: TILE,
                 split: self.split as u32,
+                lut: self.iq_lut.addr,
             },
         );
     }
@@ -322,5 +360,6 @@ impl Gemm {
         for (_, k) in self.mul.into_inner() {
             gpu.destroy_kernel(k);
         }
+        gpu.free(self.iq_lut);
     }
 }

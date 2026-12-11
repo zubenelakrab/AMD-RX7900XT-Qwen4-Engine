@@ -33,6 +33,7 @@ layout(push_constant, scalar) uniform P {
     uint y_stride;     // floats between slot outputs
     uint x_col;        // floats between column inputs
     uint y_col;        // floats between column outputs
+    uint64_t lut;      // vk_iq_grids BDA (0 if unused)
 } p;
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
 #include "expert_slots.glsl"

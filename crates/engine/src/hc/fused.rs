@@ -155,10 +155,10 @@ impl HcFused {
             shape: HcShape::from_env(),
         };
         // the single-column pipelines of every type up front (the decode step uses them all)
-        for ty in [GgmlType::Q8_0, GgmlType::Q5_K] {
+        for ty in [GgmlType::Q8_0, GgmlType::Q5_K, GgmlType::Q4_K, GgmlType::BF16] {
             hf.kernel(gpu, true, ty, 1)?;
         }
-        for ty in [GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q5_K] {
+        for ty in [GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::Q5_K, GgmlType::Q4_K, GgmlType::BF16] {
             hf.kernel(gpu, false, ty, 1)?;
         }
         Ok(hf)
@@ -177,10 +177,14 @@ impl HcFused {
             (true, GgmlType::Q8_0) if sh.xp => ("xp_hc_down_q8_0", kernels::XP_HC_DOWN_Q8_0, 512),
             (true, GgmlType::Q8_0) => ("hc_down_q8_0", kernels::HC_DOWN_Q8_0, 512),
             (true, GgmlType::Q5_K) => ("hc_down_q5_k", kernels::HC_DOWN_Q5_K, 512),
+            (true, GgmlType::Q4_K) => ("hc_down_q4_k", kernels::HC_DOWN_Q4_K, 512),
+            (true, GgmlType::BF16) => ("hc_down_bf16", kernels::HC_DOWN_BF16, 512),
             (false, GgmlType::Q6_K) if sh.xp => ("xp_hc_up_q6_k", kernels::XP_HC_UP_Q6_K, 256),
             (false, GgmlType::Q6_K) => ("hc_up_q6_k", kernels::HC_UP_Q6_K, 256),
             (false, GgmlType::Q8_0) => ("hc_up_q8_0", kernels::HC_UP_Q8_0, 256),
             (false, GgmlType::Q5_K) => ("hc_up_q5_k", kernels::HC_UP_Q5_K, 256),
+            (false, GgmlType::Q4_K) => ("hc_up_q4_k", kernels::HC_UP_Q4_K, 256),
+            (false, GgmlType::BF16) => ("hc_up_bf16", kernels::HC_UP_BF16, 256),
             _ => panic!("fused mixer: no kernel for {ty} (part A: {a})"),
         };
         let lpr = if a {

@@ -20,7 +20,7 @@ impl<'g> Decoder<'g> {
         let (s, bytes) = attn_s(a.fam, pf_max() as u64, self.ctx);
         assert!(bytes <= a.fam_bytes);
         let g = &pf.gemm;
-        let blocks = cache.ctx / 4;
+        let blocks = crate::attn::score_stride(cache.ctx);
         // decoded weights, back to back
         let mut wb = Bump(a.wbig);
         let mats = [

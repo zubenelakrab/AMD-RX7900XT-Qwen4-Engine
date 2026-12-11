@@ -84,26 +84,37 @@ fn spell(counts: &[(GgmlType, usize)]) -> String {
 /// Refuses a file whose quantisation is not UD-IQ4_XS: by `general.file_type`, and by the number
 /// format of every tensor, since the kernels are written for exactly these.
 pub fn check(m: &Model) -> Result<()> {
-    let not_it = "not the Unsloth UD-IQ4_XS quantisation this engine runs";
-    let ft = m.kv_u64("general.file_type")?;
-    if ft != FILE_TYPE {
+    let supported = |ty: GgmlType| {
+        matches!(
+            ty,
+            GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::BF16
+                | GgmlType::Q8_0
+                | GgmlType::Q4_K
+                | GgmlType::Q5_K
+                | GgmlType::Q6_K
+                | GgmlType::IQ4_NL
+                | GgmlType::IQ4_XS
+                | GgmlType::IQ3_S
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ2_S
+                | GgmlType::IQ2_XS
+                | GgmlType::IQ2_XXS
+                | GgmlType::IQ1_M
+        )
+    };
+    let have = census(m);
+    let bad: Vec<_> = have.iter().filter(|(ty, _)| !supported(*ty)).copied().collect();
+    if !bad.is_empty() {
         return Err(Error(format!(
-            "{not_it}: general.file_type = {ft}, expected {FILE_TYPE}"
+            "unsupported tensor types in model: {} (all: {})",
+            spell(&bad),
+            spell(&have)
         )));
     }
-    let have = census(m);
-    let mut census_q8_ple = CENSUS.to_vec();
-    census_q8_ple[1] = (GgmlType::Q8_0, 303);
-    census_q8_ple.pop(); // drop IQ4_NL
-    let ok_ple_q8 = std::env::var_os("AMD_ENGINE_PLE").is_some_and(|v| !v.is_empty())
-        && have == census_q8_ple
-        && m.tensor("per_layer_token_embd.weight").is_some_and(|t| t.ty == GgmlType::Q8_0);
-    if have != CENSUS && !ok_ple_q8 {
-        return Err(Error(format!(
-            "{not_it}: its tensors are {}, expected {}",
-            spell(&have),
-            spell(&CENSUS)
-        )));
+    if !m.tensor("per_layer_token_embd.weight").is_some_and(|t| matches!(t.ty, GgmlType::Q8_0 | GgmlType::IQ4_NL)) {
+        return Err(Error("missing or unsupported per_layer_token_embd.weight (need Q8_0 or IQ4_NL)".into()));
     }
     Ok(())
 }

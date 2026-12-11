@@ -28,7 +28,18 @@ impl<'g> Decoder<'g> {
         timed: bool,
         kv_q8: bool,
     ) -> Result<Decoder<'g>> {
-        let hot = crate::attn::kv_hot(ctx, kv_q8);
+        let hot = if std::env::var_os("KV_HOT").is_some() {
+            crate::attn::kv_hot(ctx, kv_q8)
+        } else {
+            let full_kv = 11 * crate::attn::AttnCache::bytes(ctx, kv_q8);
+            let pf_est = Self::prefill_plan_bytes(ctx);
+            let headroom = full_kv + pf_est + (512 << 20);
+            if gpu.budget(Heap::Device).is_ok_and(|b| b.free() >= headroom) {
+                ctx
+            } else {
+                crate::attn::kv_hot(ctx, kv_q8)
+            }
+        };
         Self::with_tier(gpu, w, ctx, eps, rope_base, timed, kv_q8, hot)
     }
 
@@ -94,6 +105,7 @@ impl<'g> Decoder<'g> {
                 HOST_KEEP,
             )?;
         }
+        let ple_w = PleW::from_weights(w);
         let k = Kernels {
             mv: MatVec::new(gpu)?,
             hc: Hc::new(gpu)?,
@@ -102,8 +114,8 @@ impl<'g> Decoder<'g> {
             moe: MoeKernels::new(gpu)?,
             attn,
             smp: Sampler::new(gpu)?,
-            ple: PleKernels::new(gpu)?,
-            mtp_in: gpu.kernel("mtp_in", kernels::MTP_IN, 32, &[])?,
+            ple: PleKernels::new_for(gpu, ple_w.emb_ty, ple_w.conv_ty)?,
+            mtp_in: gpu.kernel("mtp_in", kernels::MTP_IN, 32, &[u32::from(ple_w.emb_ty == GgmlType::BF16)])?,
             gather: gpu.kernel("gather_rows", kernels::GATHER_ROWS, 32, &[])?,
         };
         let step = gpu.buffer(Heap::Bar, STEP_BYTES)?;

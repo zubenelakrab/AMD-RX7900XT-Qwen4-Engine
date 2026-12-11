@@ -275,6 +275,13 @@ pub fn kv_hot(ctx: u32, q8: bool) -> u32 {
     hot
 }
 
+/// Score array column stride in blocks: `ctx / 4`, rounded up to a multiple of 32,768 when sliced
+/// (`attn_topk_wide1/2` takes slices of 32,768 blocks; `ctx = 450560` -> 112,640 -> 131,072 = 4 slices).
+pub fn score_stride(ctx: u32) -> u32 {
+    let b = ctx / 4;
+    if b > 32768 { b.next_multiple_of(32768) } else { b }
+}
+
 /// Cells a kernel may find written beyond the position of its column 0 (window columns, a padded chunk);
 /// the kernels' constant.
 pub const HOT_AHEAD: u32 = 2048;
@@ -380,7 +387,7 @@ impl AttnScratch {
             512 * 4,
             4096 * 4,
             512 * 4,
-            (ctx as u64 / 4) * 4,
+            score_stride(ctx) as u64 * 4,
             TOP_BLOCKS as u64 * 4 + 16,
             16 * N_CHUNKS as u64 * PART_FLOATS * 4,
             4096 * 4,

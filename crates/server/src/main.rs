@@ -67,15 +67,9 @@ fn main() {
     if let Some(d) = arg("--device") {
         gpu::select_device(&d);
     }
-    opt.ctx = match parsed("--ctx", "131072").as_str() {
-        // smaller than every measured configuration: for a desktop that needs the VRAM
-        "16384" => 16384,
-        "32768" => 32768,
-        "65536" => 65536,
-        "131072" => 131072,
-        // tiered K/V cache (TODO T2): the K/V history in host memory, a ring of it on the card
-        "262144" => 262144,
-        o => die(format!("--ctx {o}: 16384, 32768, 65536, 131072 or 262144")),
+    opt.ctx = match parsed("--ctx", "131072").parse::<u32>() {
+        Ok(c) if (16384..=524288).contains(&c) && c.is_multiple_of(4096) => c,
+        _ => die(format!("--ctx {}: multiple of 4096 in 16384..=524288", parsed("--ctx", "131072"))),
     };
     opt.kv_q8 = match parsed("--kv", if opt.ctx > 65536 { "q8" } else { "f16" }).as_str() {
         "q8" => true,

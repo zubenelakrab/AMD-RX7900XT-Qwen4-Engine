@@ -6,6 +6,7 @@
 //   conv[c] = silu(Σ_k w[k + 4c] · seq[t - 3(3 - k)][c]) over the 9-step history window + x
 //   res[s] += gated + conv;  window shifts by one (in place, each thread owns its channels)
 #include "common.glsl"
+layout(constant_id = 0) const uint CW_BF16 = 0u;
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     F32Buf key;    // f32[8192] = W_key · emb
@@ -14,7 +15,7 @@ layout(push_constant, scalar) uniform P {
     F32Buf nk;     // f32[8192]
     F32Buf nq;
     F32Buf nc;
-    F16Buf cw;     // f16[4 × 8192], w[k + 4c]
+    U8Buf cw;     // f16[4 × 8192], w[k + 4c]
     F32Buf win;    // f32[9 × 8192] history, oldest first
     float eps;
     uint pad;
@@ -28,6 +29,11 @@ float wg_sum(float v) {
     float t = 0.0;
     for (uint i = 0u; i < gl_NumSubgroups; i++) t += part[i];
     return t;
+}
+float cw_val(uint idx) {
+    uint o = idx * 2u;
+    uint h = uint(p.cw.v[o]) | (uint(p.cw.v[o + 1u]) << 8);
+    return CW_BF16 != 0u ? uintBitsToFloat(h << 16) : unpackHalf2x16(h).x;
 }
 void main() {
     uint base = gl_WorkGroupID.x * 2048u, t = gl_LocalInvocationIndex;
@@ -56,8 +62,8 @@ void main() {
         precise float x = vv[j] * rg * p.nc.v[c];
         precise float h[9];
         [[unroll]] for (uint k = 0u; k < 9u; k++) h[k] = p.win.v[k * 8192u + c];
-        precise float y = float(p.cw.v[4u * c]) * h[0] + float(p.cw.v[4u * c + 1u]) * h[3]
-                + float(p.cw.v[4u * c + 2u]) * h[6] + float(p.cw.v[4u * c + 3u]) * x;
+        precise float y = cw_val(4u * c) * h[0] + cw_val(4u * c + 1u) * h[3]
+                + cw_val(4u * c + 2u) * h[6] + cw_val(4u * c + 3u) * x;
         precise float conv = y / (1.0 + exp(-y));
         [[unroll]] for (uint k = 0u; k < 8u; k++) p.win.v[k * 8192u + c] = h[k + 1u];
         p.win.v[8u * 8192u + c] = x;

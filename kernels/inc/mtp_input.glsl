@@ -28,3 +28,9 @@ float q5k(uint64_t row, uint i) {
     precise float y = d1 * float(q) - m1;
     return y;
 }
+
+float bf16_elem(uint64_t row, uint i) {
+    U8Buf b = U8Buf(row + uint64_t(i) * 2ul);
+    uint h = uint(b.v[0]) | (uint(b.v[1]) << 8);
+    return uintBitsToFloat(h << 16);
+}

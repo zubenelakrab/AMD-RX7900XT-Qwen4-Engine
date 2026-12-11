@@ -41,6 +41,7 @@ layout(push_constant, scalar) uniform P {
     uint c_stride;
     uint pad;
     uint64_t b_lo;     // lo pair tiles (SPLIT)
+    uint64_t lut;      // vk_iq_grids BDA (0 if unused)
 } p;
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer A16 { float16_t v[]; };
 shared float16_t lds[KS * 64 * 16];

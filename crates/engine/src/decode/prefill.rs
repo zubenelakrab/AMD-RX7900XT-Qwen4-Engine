@@ -185,7 +185,8 @@ args!(ExpArgs {
     k: u32,
     c_stride: u32,
     pad: u32,
-    b_lo: u64
+    b_lo: u64,
+    lut: u64
 });
 args!(ExpIArgs {
     w: u64,

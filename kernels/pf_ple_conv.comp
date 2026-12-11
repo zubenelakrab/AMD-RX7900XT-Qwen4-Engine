@@ -4,17 +4,23 @@
 // the residual add, same formula as ple_mix.comp. Grid (32, T), thread = channel c.
 //   res[t][c] += vs[t][c] + silu(Σ_i w[4c + i] · xs[t + 3i][c])
 #include "common.glsl"
+layout(constant_id = 0) const uint CW_BF16 = 0u;
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     F32Buf xs;   // f32[9 + T][8192]: 9 history rows (oldest first), then the chunk's conv inputs
     F32Buf vs;   // f32[T][8192]
-    F16Buf cw;   // f16[4 × 8192], w[k + 4c]
+    U8Buf cw;   // f16[4 × 8192], w[k + 4c]
     F32Buf res;  // f32[T][8192] in/out
 } p;
+float cw_val(uint idx) {
+    uint o = idx * 2u;
+    uint h = uint(p.cw.v[o]) | (uint(p.cw.v[o + 1u]) << 8);
+    return CW_BF16 != 0u ? uintBitsToFloat(h << 16) : unpackHalf2x16(h).x;
+}
 void main() {
     uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
-    float y = float(p.cw.v[4u * c]) * p.xs.v[8192u * t + c] + float(p.cw.v[4u * c + 1u]) * p.xs.v[8192u * (t + 3u) + c]
-            + float(p.cw.v[4u * c + 2u]) * p.xs.v[8192u * (t + 6u) + c] + float(p.cw.v[4u * c + 3u]) * p.xs.v[8192u * (t + 9u) + c];
+    float y = cw_val(4u * c) * p.xs.v[8192u * t + c] + cw_val(4u * c + 1u) * p.xs.v[8192u * (t + 3u) + c]
+            + cw_val(4u * c + 2u) * p.xs.v[8192u * (t + 6u) + c] + cw_val(4u * c + 3u) * p.xs.v[8192u * (t + 9u) + c];
     float conv = y / (1.0 + exp(-y));
     p.res.v[8192u * t + c] += p.vs.v[8192u * t + c] + conv;
 }
