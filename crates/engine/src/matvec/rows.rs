@@ -80,14 +80,10 @@ const NARROW: [Option<Rule>; 8] = [
 ];
 
 const NARROW_SC117: [Option<Rule>; 8] = [
-    q8_rule(2048, 8192, 4, 256),
-    q8_rule(2048, 512, 8, 64),
-    q8_rule(512, 2048, 4, 256),
     Some(Rule { ty: GgmlType::Q4_K, k: 2048, rows: 12288, lpr: 16, wg: 256 }),
     Some(Rule { ty: GgmlType::Q4_K, k: 2048, rows: 8192, lpr: 16, wg: 256 }),
     Some(Rule { ty: GgmlType::Q4_K, k: 4096, rows: 2048, lpr: 16, wg: 256 }),
-    None,
-    None,
+    None, None, None, None, None,
 ];
 
 const fn q8_rule(k: u64, rows: u32, lpr: u32, wg: u32) -> Option<Rule> {
