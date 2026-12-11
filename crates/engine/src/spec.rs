@@ -45,27 +45,75 @@ use timeline::{Probe, Side};
 /// the `draft_vocab` example): the static part of the draft-head shortlist.
 static DRAFT_VOCAB: &[u8] = include_bytes!("../../../data/draft_vocab.u32");
 
+/// Calibrated 40,960-token q4x-pl draft shortlist (`data/draft_vocab_pl_q4x.u32`, K-285):
+/// all special ids (>= 248,044), all 256 single-byte tokens, BPE merge-rank prior + corpus
+/// frequency across Polish, English technical docs, code and JSON. Opt-in via `--draft-vocab q4x-pl`
+/// or `AMD_ENGINE_DRAFT_VOCAB=q4x-pl`.
+static DRAFT_VOCAB_Q4X_PL: &[u8] = include_bytes!("../../../data/draft_vocab_pl_q4x.u32");
+
 /// The default draft shortlist (TODO 6.2): every control token (`special`, e.g. the end-of-turn and
 /// thinking / tool tags — the frequency list comes from plain text and has none), then the `n` most
 /// frequent tokens. Give it to [`Decoder::set_shortlist`].
 pub fn draft_vocab(special: &[u32], n: usize) -> Vec<u32> {
+    if let Ok(spec) = std::env::var("AMD_ENGINE_DRAFT_VOCAB") {
+        let spec = spec.trim();
+        if !spec.is_empty() && !spec.eq_ignore_ascii_case("stock") {
+            if spec.eq_ignore_ascii_case("q4x-pl") {
+                return draft_vocab_q4x_pl(special, n);
+            }
+            let b = std::fs::read(spec)
+                .unwrap_or_else(|e| panic!("AMD_ENGINE_DRAFT_VOCAB={spec}: {e}"));
+            let ids = parse_draft_vocab_bytes(&b)
+                .unwrap_or_else(|e| panic!("AMD_ENGINE_DRAFT_VOCAB={spec}: {e}"));
+            return draft_vocab_from_ids(special, &ids, n);
+        }
+    }
     let mut v: Vec<u32> = special.iter().copied().filter(|&t| t < N_VOCAB).collect();
-    let owned = std::env::var("AMD_ENGINE_DRAFT_VOCAB")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(|path| {
-            let b = std::fs::read(&path)
-                .unwrap_or_else(|e| panic!("AMD_ENGINE_DRAFT_VOCAB={path}: {e}"));
-            eprintln!("engine: draft_vocab override {path} ({} ids)", b.len() / 4);
-            b
-        });
-    let raw: &[u8] = owned.as_deref().unwrap_or(DRAFT_VOCAB);
     v.extend(
-        raw.chunks_exact(4)
+        DRAFT_VOCAB
+            .chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .take(n),
     );
     v
+}
+
+/// Deduplicated draft shortlist built from `special` followed by `ranked` ids, capped at `limit`
+/// unique valid token ids (`< N_VOCAB`). Preserves exact `limit` static capacity when `ranked`
+/// supplies enough unique ids so sampler-slice rounding never drops a 4,096-token slice.
+pub fn draft_vocab_from_ids(special: &[u32], ranked: &[u32], limit: usize) -> Vec<u32> {
+    let mut seen = vec![false; N_VOCAB as usize];
+    let mut out = Vec::with_capacity(limit);
+    for &t in special.iter().chain(ranked.iter()) {
+        if out.len() >= limit {
+            break;
+        }
+        if t < N_VOCAB && !seen[t as usize] {
+            seen[t as usize] = true;
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Parses a little-endian `.u32` draft shortlist file.
+pub fn parse_draft_vocab_bytes(raw: &[u8]) -> std::result::Result<Vec<u32>, String> {
+    if raw.is_empty() || raw.len() % 4 != 0 {
+        return Err(format!(
+            "draft vocab file size {} is empty or not a multiple of 4 bytes",
+            raw.len()
+        ));
+    }
+    Ok(raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+/// Opt-in calibrated q4x-pl draft shortlist (K-285), capped at `limit` unique tokens.
+pub fn draft_vocab_q4x_pl(special: &[u32], limit: usize) -> Vec<u32> {
+    let ids = parse_draft_vocab_bytes(DRAFT_VOCAB_Q4X_PL).expect("embedded q4x-pl draft vocab");
+    draft_vocab_from_ids(special, &ids, limit)
 }
 
 /// `p` for the token that follows `seq` and then `more`, with the draw `rnd`: `hist` = their last
@@ -216,5 +264,43 @@ mod tests {
             with_hist(SampleParams { n_hist: 0, ..on }, 0.5, &seq, &[]).n_hist,
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod draft_vocab_tests {
+    use super::*;
+
+    #[test]
+    fn q4x_pl_shortlist_is_valid_exact_40960() {
+        let raw_ids = parse_draft_vocab_bytes(DRAFT_VOCAB_Q4X_PL).unwrap();
+        assert_eq!(raw_ids.len(), 40960);
+        let mut seen = vec![false; N_VOCAB as usize];
+        for &id in &raw_ids {
+            assert!(id < N_VOCAB, "token id {id} out of vocab range");
+            assert!(!seen[id as usize], "duplicate token id {id} in q4x-pl");
+            seen[id as usize] = true;
+        }
+        // All special ids >= 248_044 must be present (q4x recipe)
+        for id in 248_044..N_VOCAB {
+            assert!(seen[id as usize], "missing special token id {id}");
+        }
+        // All 256 low byte ids 0..256 must be present
+        for id in 0..256u32 {
+            assert!(seen[id as usize], "missing byte token id {id}");
+        }
+        // Combining with control tokens still yields exact 40960 unique ids aligned with SLICE
+        let special: Vec<u32> = (248_044..248_070).collect();
+        let merged = draft_vocab_q4x_pl(&special, 40960);
+        assert_eq!(merged.len(), 40960);
+        assert_eq!((merged.len() as u32 + 8192) % crate::sample::SLICE, 0);
+    }
+
+    #[test]
+    fn custom_shortlist_parse_and_dedup() {
+        assert!(parse_draft_vocab_bytes(&[]).is_err());
+        assert!(parse_draft_vocab_bytes(&[1, 2, 3]).is_err());
+        let ids = draft_vocab_from_ids(&[10, 20, N_VOCAB + 5], &[20, 30, 10, 40, 50], 4);
+        assert_eq!(ids, vec![10, 20, 30, 40]);
     }
 }

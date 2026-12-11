@@ -114,6 +114,25 @@ fn main() {
     opt.shortlist = parsed("--shortlist", "40960")
         .parse()
         .unwrap_or_else(|_| die("--shortlist: a number".into()));
+    let draft_vocab_spec = arg("--draft-vocab")
+        .or_else(|| std::env::var("AMD_ENGINE_DRAFT_VOCAB").ok())
+        .filter(|s| !s.is_empty());
+    if let Some(spec) = draft_vocab_spec {
+        opt.draft_vocab = match spec.as_str() {
+            "stock" => None,
+            "q4x-pl" => Some(server::engine_worker::DraftVocab::Q4xPl),
+            path => {
+                let raw = std::fs::read(path)
+                    .unwrap_or_else(|e| die(format!("--draft-vocab {path}: {e}")));
+                let ids = engine::spec::parse_draft_vocab_bytes(&raw)
+                    .unwrap_or_else(|e| die(format!("--draft-vocab {path}: {e}")));
+                Some(server::engine_worker::DraftVocab::Custom {
+                    path: path.to_string(),
+                    ids,
+                })
+            }
+        };
+    }
     opt.idle = arg("--idle-unload").map(|s| {
         Duration::from_secs(
             s.parse()
@@ -240,6 +259,7 @@ fn main() {
         "suffix": opt.suffix.map(|p| p.min_k),
         "call_margins": opt.suffix.and_then(|p| p.call_depth).and_then(|d| d.margins()),
         "shortlist": opt.shortlist,
+        "draft_vocab": opt.draft_vocab.as_ref().map(|v| v.label()).unwrap_or("stock"),
         "prefill_chunk_tokens": engine::decode::pf_max(),
         "prefill_format": engine::decode::prefill_format().name(),
         "prefill_scratch_bytes": engine::decode::Decoder::prefill_plan_bytes(opt.ctx),

@@ -377,6 +377,43 @@ impl Tokenizer {
         }
     }
 
+    /// Ids of all 256 single-byte tokens (0x00..=0xFF), ascending.
+    pub fn byte_token_ids(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self
+            .byte_enc
+            .iter()
+            .filter_map(|c| self.token_to_id.get(&c.to_string()).copied())
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// BPE merge rank per token id: 0 for single-byte tokens, 1 + merge index for merged tokens,
+    /// `u32::MAX` for tokens without a BPE merge entry (e.g. special/unused tokens).
+    pub fn bpe_ranks(&self, m: &gguf::Model) -> Result<Vec<u32>, String> {
+        let arr = m
+            .kv("tokenizer.ggml.merges")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "missing tokenizer.ggml.merges".to_string())?;
+        let mut ranks = vec![u32::MAX; self.tokens.len()];
+        for id in self.byte_token_ids() {
+            ranks[id as usize] = 0;
+        }
+        for (rank, v) in arr.iter().enumerate() {
+            let s = v.as_str().ok_or("merge not a string")?;
+            let (a, b) = s.split_once(' ').ok_or_else(|| format!("bad merge {s:?}"))?;
+            let merged = format!("{a}{b}");
+            if let Some(&id) = self.token_to_id.get(&merged) {
+                let r = (rank as u32).saturating_add(1);
+                if r < ranks[id as usize] {
+                    ranks[id as usize] = r;
+                }
+            }
+        }
+        Ok(ranks)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Vec<u8> {
         ids.iter().flat_map(|&i| self.token_bytes(i)).collect()
     }
