@@ -25,6 +25,36 @@ use super::*;
 /// the 11 caches at 262144) whatever the sequence's length, so the shelf holds one sequence of this
 /// kind at most, outside the byte budget below: the engine then has two sets of host blocks, the
 /// decoder's and the parked one's (or a spare set once the parked one is back).
+/// Opt-in configuration for the two-level VRAM + Host RAM prefix cache with pinned system+tools
+/// prefix (K-291, lxe: `multi-session-prefix-cache-host-parking`, `protected-lru-prefix-cache-segment`).
+/// When `Session::prefix_cache` is `None` (default), behaviour is bit-for-bit identical to `sc117`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixCacheConfig {
+    /// Total host-RAM budget in bytes for L2 parked sessions + pinned system+tools prefix.
+    pub budget_bytes: u64,
+    /// Maximum number of unprotected L2 parked sequences on the LRU shelf.
+    pub park_slots: usize,
+    /// Minimum system+tools prefix length (tokens) eligible for L2 pinning.
+    pub pin_min_tokens: usize,
+}
+
+impl PrefixCacheConfig {
+    /// Standard K-291 two-level cache configuration for a `mib`-MiB host RAM L2 budget:
+    /// 8 LRU shelf slots, protected pinned prefix capped at 50% of budget, minimum 64 tokens.
+    pub fn from_mib(mib: u64) -> Self {
+        Self {
+            budget_bytes: mib << 20,
+            park_slots: 8,
+            pin_min_tokens: 64,
+        }
+    }
+
+    /// Protected segment cap (50% of L2 host-RAM budget, per `protected-lru-prefix-cache-segment`).
+    pub fn pin_budget_bytes(&self) -> u64 {
+        self.budget_bytes / 2
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
     /// Every token of the last sequence with a known id.
@@ -37,6 +67,13 @@ pub struct Session {
     pub(super) np: usize,
     pub(super) shelf: Vec<Shelved>,
     pub(super) clock: u64,
+    /// Opt-in K-291 two-level prefix cache policy (`None` = stock `sc117`).
+    pub(super) prefix_cache: Option<PrefixCacheConfig>,
+    /// Dedicated protected L2 Host-RAM slot for the pinned `system+tools` prefix (never evicted by
+    /// unprotected LRU shelf traffic).
+    pub(super) pinned: Option<Shelved>,
+    /// Token length of the `system+tools` prefix boundary for the next `generate_in` call (`0` = off).
+    pub(super) next_pin_prefix: usize,
 }
 
 /// A sequence in host memory.
@@ -76,6 +113,102 @@ impl Session {
     ///
     /// Returns `false` and releases nothing when the live sequence cannot be parked: the budget
     /// or the count cannot be met, or host memory would still be short after the releases.
+    /// Creates a session with the opt-in K-291 two-level prefix cache enabled.
+    pub fn with_prefix_cache(cfg: PrefixCacheConfig) -> Self {
+        Self {
+            prefix_cache: Some(cfg),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the `system+tools` prefix boundary length (in tokens) for the next [`generate_in`] call.
+    /// No-op when `prefix_cache` is `None`.
+    pub fn set_pin_prefix(&mut self, len: usize) {
+        self.next_pin_prefix = if self.prefix_cache.is_some() { len } else { 0 };
+    }
+
+    /// Length of the currently pinned L2 system+tools prefix (0 if none).
+    pub fn pinned_len(&self) -> usize {
+        self.pinned.as_ref().map_or(0, |s| s.seq.len())
+    }
+
+    /// Host bytes held by the pinned L2 system+tools prefix (0 if none).
+    pub fn pinned_bytes(&self) -> u64 {
+        self.pinned.as_ref().map_or(0, Shelved::bytes)
+    }
+
+    /// Active L2 host-RAM byte budget available to the unprotected LRU shelf.
+    pub(super) fn shelf_budget(&self) -> u64 {
+        match self.prefix_cache {
+            Some(cfg) => cfg.budget_bytes.saturating_sub(self.pinned_bytes()),
+            None => PARK_BUDGET,
+        }
+    }
+
+    /// Active L2 LRU shelf slot limit (respecting `prefix_cache` when enabled).
+    pub(super) fn effective_park_limit(&self, park: usize) -> usize {
+        match self.prefix_cache {
+            Some(cfg) if park > 0 => cfg.park_slots.max(park),
+            _ => park,
+        }
+    }
+
+    /// Pins `prefix` (must match a live checkpoint at `prefix.len()`) in the protected L2 Host-RAM
+    /// slot if `prefix_cache` is enabled, `prefix.len() >= pin_min_tokens`, and it fits within
+    /// `pin_budget_bytes`. Never evicts or disturbs the live sequence.
+    pub(super) fn pin_prefix(
+        &mut self,
+        dec: &mut Decoder,
+        prefix: &[u32],
+        spec: bool,
+    ) -> bool {
+        let Some(cfg) = self.prefix_cache else {
+            return false;
+        };
+        let len = prefix.len();
+        if len < cfg.pin_min_tokens {
+            return false;
+        }
+        if self
+            .pinned
+            .as_ref()
+            .is_some_and(|p| p.spec == spec && p.seq.as_slice() == prefix)
+        {
+            return false;
+        }
+        let need = dec.park_prefix_size(len as u32) + (len as u64) * 4;
+        if need > cfg.pin_budget_bytes() {
+            return false;
+        }
+        // Evict unprotected LRU shelf entries first if needed so pinned + shelf stays within budget.
+        let target_shelf_budget = cfg.budget_bytes.saturating_sub(need);
+        while self.shelf.iter().map(Shelved::bytes).sum::<u64>() > target_shelf_budget {
+            let Some(i) = (0..self.shelf.len()).min_by_key(|&i| self.shelf[i].used) else {
+                break;
+            };
+            dec.unpark_drop(self.shelf.remove(i).p);
+        }
+        // Release previous pinned entry before allocating the new one so host memory is reused cleanly.
+        let old = self.pinned.take();
+        if let Some(old_pin) = old {
+            dec.unpark_drop(old_pin.p);
+        }
+        match dec.park_prefix_copy(len as u32) {
+            Ok(p) => {
+                self.clock += 1;
+                self.pinned = Some(Shelved {
+                    seq: prefix.to_vec(),
+                    spec,
+                    np: len + 1,
+                    p,
+                    used: self.clock,
+                });
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub(super) fn make_room(
         &mut self,
         dec: &mut Decoder,
@@ -86,6 +219,7 @@ impl Session {
     ) -> bool {
         let bytes = dec.park_size(len) + u64::from(len) * 4;
         let handed = dec.parks_handed(len);
+        let budget = self.shelf_budget();
         let shelf: Vec<Entry> = (self.shelf.iter())
             .map(|s| Entry {
                 bytes: s.bytes(),
@@ -93,7 +227,7 @@ impl Session {
                 handed: s.p.handed(),
             })
             .collect();
-        let Some(gone) = victims(&shelf, limit, bytes, keep, stays, handed) else {
+        let Some(gone) = victims_with_budget(&shelf, limit, budget, bytes, keep, stays, handed) else {
             return false;
         };
         let kept = self.shelf.iter().find(|s| Some(s.used) == keep);
@@ -155,8 +289,11 @@ impl Session {
         }
     }
 
-    /// Releases the parked sequences. Call it before the decoder is destroyed.
+    /// Releases the parked sequences and any pinned prefix. Call it before the decoder is destroyed.
     pub fn destroy(mut self, dec: &mut Decoder) {
+        if let Some(pin) = self.pinned.take() {
+            dec.unpark_drop(pin.p);
+        }
         for s in self.shelf.drain(..) {
             dec.unpark_drop(s.p);
         }
@@ -170,7 +307,7 @@ impl Session {
     /// Host bytes of the parked sequences, without the host blocks of a handed-over one
     /// ([`Session::parked_host_bytes`]).
     pub fn parked_bytes(&self) -> u64 {
-        self.shelf.iter().map(Shelved::bytes).sum()
+        self.shelf.iter().map(Shelved::bytes).sum::<u64>() + self.pinned_bytes()
     }
 
     /// Bytes of the host blocks that handed-over sequences hold (TODO T5).
@@ -191,6 +328,7 @@ struct Entry {
 /// `handed`) can be parked within `limit` sequences and the byte budget — the least recently used
 /// first, never the one used at `keep` — or `None` if no choice of them makes room. `stays`: the
 /// kept sequence remains on the shelf (otherwise it is about to leave and does not count).
+#[cfg(test)]
 fn victims(
     shelf: &[Entry],
     limit: usize,
@@ -199,8 +337,20 @@ fn victims(
     stays: bool,
     handed: bool,
 ) -> Option<Vec<usize>> {
+    victims_with_budget(shelf, limit, PARK_BUDGET, bytes, keep, stays, handed)
+}
+
+fn victims_with_budget(
+    shelf: &[Entry],
+    limit: usize,
+    budget: u64,
+    bytes: u64,
+    keep: Option<u64>,
+    stays: bool,
+    handed: bool,
+) -> Option<Vec<usize>> {
     let kept = shelf.iter().position(|s| Some(s.used) == keep);
-    if bytes + kept.map_or(0, |i| shelf[i].bytes) > PARK_BUDGET {
+    if bytes + kept.map_or(0, |i| shelf[i].bytes) > budget {
         return None;
     }
     let mut gone = Vec::new();
@@ -216,7 +366,7 @@ fn victims(
     loop {
         let left = (0..shelf.len()).filter(|i| !gone.contains(i));
         let held: u64 = left.clone().map(|i| shelf[i].bytes).sum();
-        if held + bytes <= PARK_BUDGET && left.clone().count() < cap {
+        if held + bytes <= budget && left.clone().count() < cap {
             break;
         }
         let i = left
@@ -232,6 +382,17 @@ fn victims(
 /// When the slots are full, the checkpoint whose loss joins the two smallest neighbouring gaps makes
 /// room — but never the one at `pin` (the end of this request's prompt: the most likely place for the
 /// next request to resume) and never the newest.
+/// Chooses the L1 checkpoint slot index to drop when full, protecting `pin` (prompt end),
+/// `pin_prefix` (system+tools boundary, 0 = none), and the newest slot.
+fn pick_ckpt_victim(l: &[u32], pin: usize, pin_prefix: usize) -> Option<usize> {
+    if l.len() < 2 {
+        return None;
+    }
+    (0..l.len() - 1)
+        .filter(|&i| l[i] as usize != pin && (pin_prefix == 0 || l[i] as usize != pin_prefix))
+        .min_by_key(|&i| l[i + 1] - if i == 0 { 0 } else { l[i - 1] })
+}
+
 pub(super) fn checkpoint(
     dec: &mut Decoder,
     st: &mut Stats,
@@ -239,13 +400,21 @@ pub(super) fn checkpoint(
     mtp_tok: Option<u32>,
     pin: usize,
 ) -> Result<()> {
+    checkpoint_pinned(dec, st, len, mtp_tok, pin, 0)
+}
+
+pub(super) fn checkpoint_pinned(
+    dec: &mut Decoder,
+    st: &mut Stats,
+    len: usize,
+    mtp_tok: Option<u32>,
+    pin: usize,
+    pin_prefix: usize,
+) -> Result<()> {
     let t = Instant::now();
     let l = dec.checkpoints();
     if l.len() >= CKPT_SLOTS && !l.contains(&(len as u32)) {
-        let gone = (0..l.len() - 1)
-            .filter(|&i| l[i] as usize != pin)
-            .min_by_key(|&i| l[i + 1] - if i == 0 { 0 } else { l[i - 1] });
-        if let Some(i) = gone {
+        if let Some(i) = pick_ckpt_victim(&l, pin, pin_prefix) {
             dec.checkpoint_drop(l[i]);
         }
     }
@@ -321,5 +490,35 @@ mod tests {
             victims(&shelf, 3, 1 << 20, Some(1), true, false),
             Some(vec![])
         );
+    }
+
+    #[test]
+    fn prefix_cache_protected_budget_and_ckpt_pin() {
+        let cfg = PrefixCacheConfig::from_mib(8192);
+        assert_eq!(cfg.budget_bytes, 8 << 30);
+        assert_eq!(cfg.pin_budget_bytes(), 4 << 30);
+        assert_eq!(cfg.park_slots, 8);
+        assert_eq!(cfg.pin_min_tokens, 64);
+
+        // Suppose 2 GiB is occupied by the pinned system+tools prefix, leaving 6 GiB for the LRU shelf.
+        let shelf_budget = cfg.budget_bytes - (2 << 30);
+        let shelf = [e(2, 1, false), e(2, 2, false), e(2, 3, false)];
+        // Adding a 2 GiB session evicts only the oldest unprotected shelf entry (index 0)
+        assert_eq!(
+            victims_with_budget(&shelf, cfg.park_slots, shelf_budget, 2 << 30, None, false, false),
+            Some(vec![0])
+        );
+        // A 7 GiB session cannot exceed the remaining 6 GiB shelf budget (pinned 2 GiB is never evicted)
+        assert_eq!(
+            victims_with_budget(&shelf, cfg.park_slots, shelf_budget, 7 << 30, None, false, false),
+            None
+        );
+
+        // L1 checkpoint victim picker protects both prompt end (`pin`) and system+tools (`pin_prefix`)
+        let slots = vec![500, 1024, 1500, 2200, 4096];
+        // Neighbor gaps: idx0=1024, idx1=1000 (smallest!), idx2=1176, idx3=2596
+        assert_eq!(pick_ckpt_victim(&slots, 4096, 0), Some(1));
+        // Protecting pin_prefix=1024 skips idx1 and evicts idx0 instead
+        assert_eq!(pick_ckpt_victim(&slots, 4096, 1024), Some(0));
     }
 }

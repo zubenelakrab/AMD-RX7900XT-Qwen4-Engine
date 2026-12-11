@@ -108,6 +108,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         tools,
         call_seed,
         spans,
+        pin_prefix,
         ..
     } = prep;
     // the request is accepted: its spans are the tokenizer cache of the next one
@@ -136,6 +137,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
             max_tokens: par.max_tokens,
             sampling: par.sampling,
             seed: par.seed,
+            pin_prefix,
         },
         sink: Box::new(ChatSink {
             app: app.clone(),

@@ -133,6 +133,18 @@ fn main() {
             }
         };
     }
+    let prefix_cache_spec = arg("--prefix-cache-mb")
+        .or_else(|| std::env::var("AMD_ENGINE_PREFIX_CACHE_MB").ok())
+        .filter(|s| !s.is_empty());
+    if let Some(s) = prefix_cache_spec {
+        let mib: u64 = s
+            .parse()
+            .unwrap_or_else(|_| die("--prefix-cache-mb: MiB (0 or 256..=131072)".into()));
+        if mib != 0 && !(256..=131072).contains(&mib) {
+            die("--prefix-cache-mb: 0 (off) or 256..=131072 MiB".into());
+        }
+        opt.prefix_cache_mb = mib;
+    }
     opt.idle = arg("--idle-unload").map(|s| {
         Duration::from_secs(
             s.parse()
@@ -260,6 +272,7 @@ fn main() {
         "call_margins": opt.suffix.and_then(|p| p.call_depth).and_then(|d| d.margins()),
         "shortlist": opt.shortlist,
         "draft_vocab": opt.draft_vocab.as_ref().map(|v| v.label()).unwrap_or("stock"),
+        "prefix_cache_mb": opt.prefix_cache_mb,
         "prefill_chunk_tokens": engine::decode::pf_max(),
         "prefill_format": engine::decode::prefill_format().name(),
         "prefill_scratch_bytes": engine::decode::Decoder::prefill_plan_bytes(opt.ctx),

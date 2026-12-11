@@ -21,6 +21,8 @@ pub struct Prepared {
     /// The tokenizer's span cache as this request would leave it: commit it once the request is
     /// accepted (dropped, the cache stays as it was).
     pub spans: Option<prompt_tokens::Pending>,
+    /// K-291: token length of leading `<|im_start|>system ... <|im_end|>` (system + tools) prefix.
+    pub pin_prefix: usize,
 }
 
 /// Renders the chat template for `req` (`messages`, `tools`, `reasoning_effort`) and tokenizes it.
@@ -205,6 +207,11 @@ fn prepare_with(
     } else {
         images::expand(ids, images, &pads)?
     };
+    let pin_prefix = if ids.is_empty() || !images.is_empty() {
+        0
+    } else {
+        system_tools_prefix_len(&prompt, &app.tok, &ids)
+    };
     Ok(Prepared {
         prompt,
         ids,
@@ -215,6 +222,7 @@ fn prepare_with(
         tools: tools.as_ref().and_then(ToolTypes::from_tools),
         call_seed,
         spans: None,
+        pin_prefix,
     })
 }
 
@@ -395,4 +403,77 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
             .and_then(Value::as_bool)
             == Some(true),
     })
+}
+
+/// Byte end of all leading `<|im_start|>system ... <|im_end|>[\n]` blocks (tools + system prompt)
+/// in a rendered Qwen4 chat prompt, returning `0` if there is no leading system block or no turn
+/// follows it.
+pub fn system_tools_prefix_byte_end(prompt: &str) -> usize {
+    const SYS_START: &str = "<|im_start|>system";
+    const IM_END: &str = "<|im_end|>";
+    let mut off = 0usize;
+    let mut blocks = 0usize;
+    while prompt[off..].starts_with(SYS_START) {
+        let after_start = off + SYS_START.len();
+        // Require whitespace/newline or end marker right after "system" so we never match a weird role
+        let next_ch = prompt[after_start..].chars().next();
+        if !matches!(next_ch, Some('\n' | '\r' | ' ' | '<')) {
+            break;
+        }
+        let Some(rel_end) = prompt[after_start..].find(IM_END) else {
+            return 0;
+        };
+        off = after_start + rel_end + IM_END.len();
+        if prompt[off..].starts_with('\n') {
+            off += 1;
+        }
+        blocks += 1;
+    }
+    if blocks == 0 || off >= prompt.len() {
+        0
+    } else {
+        off
+    }
+}
+
+/// Token length of the leading `system+tools` prefix in `ids`, verified token-for-token against
+/// `tok.encode(&prompt[..byte_end], true)` (returns `0` on any mismatch or if it covers the end).
+pub fn system_tools_prefix_len(prompt: &str, tok: &tokenizer::Tokenizer, ids: &[u32]) -> usize {
+    let byte_end = system_tools_prefix_byte_end(prompt);
+    if byte_end == 0 {
+        return 0;
+    }
+    let prefix_ids = tok.encode(&prompt[..byte_end], true);
+    let n = prefix_ids.len();
+    if n > 0 && n < ids.len().saturating_sub(1) && ids[..n] == prefix_ids[..] {
+        n
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod prefix_pin_tests {
+    use super::*;
+
+    #[test]
+    fn detects_single_and_double_system_tools_blocks() {
+        let single = "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n";
+        let end = system_tools_prefix_byte_end(single);
+        assert_eq!(&single[..end], "<|im_start|>system\nYou are helpful.<|im_end|>\n");
+        assert!(single[end..].starts_with("<|im_start|>user"));
+
+        let tools_and_sys = "<|im_start|>system\n# Tools\n<tools>{}</tools><|im_end|>\n<|im_start|>system\nCore mandates.<|im_end|>\n<|im_start|>user\nFix bug<|im_end|>\n";
+        let end2 = system_tools_prefix_byte_end(tools_and_sys);
+        assert_eq!(
+            &tools_and_sys[..end2],
+            "<|im_start|>system\n# Tools\n<tools>{}</tools><|im_end|>\n<|im_start|>system\nCore mandates.<|im_end|>\n"
+        );
+        assert!(tools_and_sys[end2..].starts_with("<|im_start|>user"));
+
+        // No system block
+        assert_eq!(system_tools_prefix_byte_end("<|im_start|>user\nHi<|im_end|>\n"), 0);
+        // System-only prompt (nothing follows)
+        assert_eq!(system_tools_prefix_byte_end("<|im_start|>system\nOnly sys<|im_end|>\n"), 0);
+    }
 }

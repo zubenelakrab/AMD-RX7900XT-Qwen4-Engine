@@ -62,6 +62,8 @@ pub struct GenRequest {
     pub sampling: Sampling,
     /// `None`: a different stream every request.
     pub seed: Option<u32>,
+    /// K-291: token length of leading system+tools prefix to pin (`0` = none).
+    pub pin_prefix: usize,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -101,6 +103,9 @@ pub struct GenStats {
     pub parked: bool,
     pub unparked: bool,
     pub swap_s: f64,
+    /// K-291: hit / saved the pinned system+tools prefix in L2 host RAM.
+    pub pinned_hit: bool,
+    pub pinned_saved: bool,
 }
 
 #[derive(Debug, Clone)]

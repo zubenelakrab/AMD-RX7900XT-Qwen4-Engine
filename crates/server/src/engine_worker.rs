@@ -47,6 +47,8 @@ pub struct Options {
     pub shortlist: usize,
     /// Opt-in draft shortlist source (K-285). `None` = stock `sc117` (`data/draft_vocab.u32`).
     pub draft_vocab: Option<DraftVocab>,
+    /// Opt-in K-291 two-level VRAM + Host RAM prefix cache budget in MiB (`0` = off = stock `sc117`).
+    pub prefix_cache_mb: u64,
     /// Free the card after this long without a request (`None` = keep the model loaded).
     pub idle: Option<Duration>,
     /// Bytes that must stay free in each heap on top of the weights when loading.
@@ -68,6 +70,7 @@ impl Options {
             suffix: None,
             shortlist: 40960,
             draft_vocab: None,
+            prefix_cache_mb: 0,
             idle: None,
             reserve: 1 << 30,
             round_log: None,
@@ -197,7 +200,11 @@ fn serve(
             Err(e) => result = Err(e),
         }
     }
-    let mut sess = Session::default();
+    let mut sess = if opt.prefix_cache_mb > 0 {
+        Session::with_prefix_cache(spec::PrefixCacheConfig::from_mib(opt.prefix_cache_mb))
+    } else {
+        Session::default()
+    };
     let mut load_s = t_load.elapsed().as_secs_f64();
     // TODO B6: a log that cannot be opened is reported, not fatal
     let mut round_log = opt.round_log.as_ref().and_then(|p| {
@@ -270,18 +277,26 @@ fn serve(
         let mut cold = Session::default();
         let t_req = std::time::Instant::now();
         let (mut cold_parked, mut cold_park_s) = (false, 0.0);
+        let park_slots = if opt.prefix_cache_mb > 0 {
+            spec::PrefixCacheConfig::from_mib(opt.prefix_cache_mb).park_slots
+        } else {
+            spec::Config::PARK
+        };
         let (session, ckpt_every, ckpt_gen, park) = if req.cache_prompt {
+            if opt.prefix_cache_mb > 0 {
+                sess.set_pin_prefix(req.pin_prefix);
+            }
             (
                 &mut sess,
                 spec::Config::CKPT_EVERY,
                 spec::Config::CKPT_GEN,
-                spec::Config::PARK,
+                park_slots,
             )
         } else {
             // This request resets the decoder: park the live sequence first so a later
             // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
             let t = Instant::now();
-            cold_parked = sess.park_live(&mut dec, spec::Config::PARK);
+            cold_parked = sess.park_live(&mut dec, park_slots);
             cold_park_s = t.elapsed().as_secs_f64();
             sess.clear();
             (&mut cold, 0, 0, 0)
@@ -368,6 +383,8 @@ fn serve(
                     parked: s.parked || cold_parked,
                     unparked: s.unparked,
                     swap_s: s.swap_s + cold_park_s,
+                    pinned_hit: s.pinned_hit,
+                    pinned_saved: s.pinned_saved,
                 }));
                 load_s = 0.0;
             }

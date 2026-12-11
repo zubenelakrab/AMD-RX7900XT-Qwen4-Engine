@@ -156,6 +156,8 @@ fn rig_with(
                 parked: false,
                 unparked: true,
                 swap_s: 0.002,
+                pinned_hit: false,
+                pinned_saved: false,
             }));
         }
     });

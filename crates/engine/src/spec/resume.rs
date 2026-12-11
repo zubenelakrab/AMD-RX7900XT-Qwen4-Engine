@@ -16,6 +16,7 @@ pub(super) fn resume(
     park: usize,
 ) -> Result<usize> {
     let np = prompt.len();
+    let park = sess.effective_park_limit(park);
     // Positions whose state can be kept: the common prefix with what the decoder holds, and never the
     // last prompt token (its step produces the first prediction). `r_live` = where the live sequence
     // can be resumed inside it.
@@ -28,7 +29,7 @@ pub(super) fn resume(
         dec.checkpoint_at(same as u32).map_or(0, |c| c as usize)
     };
     // The same for the parked sequences: is one of them the better start?
-    let best = sess
+    let mut best = sess
         .shelf
         .iter()
         .filter(|s| s.spec == spec)
@@ -38,6 +39,28 @@ pub(super) fn resume(
         })
         .max()
         .filter(|&(r, _)| r >= r_live + SWAP_MIN);
+    // K-291: also check the protected L2 pinned system+tools prefix slot (never evicted by LRU).
+    let pinned_resume = sess.prefix_cache.and_then(|pc| {
+        let pin = sess.pinned.as_ref()?;
+        if pin.spec != spec {
+            return None;
+        }
+        let plen = pin.seq.len();
+        if plen < pc.pin_min_tokens || plen >= np || prompt[..plen] != pin.seq[..] {
+            return None;
+        }
+        if pin.p.checkpoint_at(plen as u32) != Some(plen as u32) {
+            return None;
+        }
+        if plen >= r_live + pc.pin_min_tokens && best.map_or(true, |(r, _)| plen > r) {
+            Some(plen)
+        } else {
+            None
+        }
+    });
+    if pinned_resume.is_some() {
+        best = None;
+    }
     // A request that leaves the parked sequence before the end of that sequence's own prompt is
     // another branch of it (a sub-agent on the shared system prompt, an edited history): the
     // prefix is copied back and the sequence stays parked, so its own continuation still finds
@@ -55,7 +78,7 @@ pub(super) fn resume(
     // state. Its end gets a checkpoint first: a parked sequence resumes at checkpoints only.
     let t_swap = Instant::now();
     let leaves = sess.fed > 0 && same + 1 < sess.np && sess.fed >= r_live + SWAP_MIN;
-    if park > 0 && (leaves || (best.is_some() && sess.fed >= SWAP_MIN)) {
+    if park > 0 && (leaves || ((best.is_some() || pinned_resume.is_some()) && sess.fed >= SWAP_MIN)) {
         let fed = sess.fed as u32;
         checkpoint(
             dec,
@@ -89,22 +112,33 @@ pub(super) fn resume(
             }
         }
     }
-    let (same, r_live) = match best {
-        Some((resume, used)) => {
-            let i = sess.shelf.iter().position(|s| s.used == used).unwrap();
-            if stays {
-                // used just now: the last to go when room is needed
-                sess.clock += 1;
-                sess.shelf[i].used = sess.clock;
-                dec.unpark_copy(&sess.shelf[i].p, resume as u32)?;
-            } else {
-                let s = sess.shelf.remove(i);
-                dec.unpark_prefix(s.p, resume as u32)?;
+    let restored_by_copy = stays || pinned_resume.is_some();
+    let (same, r_live) = if let Some(resume) = pinned_resume {
+        let pin = sess.pinned.as_mut().unwrap();
+        sess.clock += 1;
+        pin.used = sess.clock;
+        dec.unpark_copy(&pin.p, resume as u32)?;
+        st.unparked = true;
+        st.pinned_hit = true;
+        (resume, resume)
+    } else {
+        match best {
+            Some((resume, used)) => {
+                let i = sess.shelf.iter().position(|s| s.used == used).unwrap();
+                if stays {
+                    // used just now: the last to go when room is needed
+                    sess.clock += 1;
+                    sess.shelf[i].used = sess.clock;
+                    dec.unpark_copy(&sess.shelf[i].p, resume as u32)?;
+                } else {
+                    let s = sess.shelf.remove(i);
+                    dec.unpark_prefix(s.p, resume as u32)?;
+                }
+                st.unparked = true;
+                (resume, resume)
             }
-            st.unparked = true;
-            (resume, resume)
+            None => (same, r_live),
         }
-        None => (same, r_live),
     };
     if st.parked || st.unparked {
         st.swap_s = t_swap.elapsed().as_secs_f64();
@@ -116,7 +150,7 @@ pub(super) fn resume(
     } else {
         // later checkpoints are no prefixes of this prompt (none exist when resuming at the end)
         dec.checkpoint_trim(same as u32, false);
-        if st.unparked && stays {
+        if st.unparked && restored_by_copy {
             // the copy left the decoder at the parked checkpoint
         } else if st.parked && !st.unparked {
             // the live sequence was parked just now: the decoder still holds its cells, the

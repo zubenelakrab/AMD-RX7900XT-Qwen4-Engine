@@ -36,6 +36,108 @@ impl<'g> Decoder<'g> {
                 .sum::<u64>()
     }
 
+    /// Host bytes [`Decoder::park_prefix_copy`] takes for the first `len` positions plus one
+    /// checkpoint slot.
+    pub(crate) fn park_prefix_size(&self, len: u32) -> u64 {
+        let (cells, pooled) = self.parked_cache_layout(len);
+        let slot_bytes = self
+            .slots
+            .iter()
+            .find(|s| s.len == len)
+            .map_or_else(|| self.ckpt_parts().iter().map(|p| p.2).sum(), |s| s.buf.size);
+        (2 * cells + pooled) * self.caches.len() as u64 + slot_bytes
+    }
+
+    /// Copies the first `len` positions (K/V cells + pooled indexer keys) and the existing
+    /// checkpoint at `len` into a standalone [`Parked`] snapshot in host memory (K-291), leaving
+    /// the live decoder and all its live checkpoints untouched.
+    pub fn park_prefix_copy(&mut self, len: u32) -> Result<Parked> {
+        assert!(len > 0);
+        let slot_idx = self
+            .slots
+            .iter()
+            .position(|s| s.len == len)
+            .expect("park_prefix_copy requires an existing checkpoint at len");
+        let slot_size = self.slots[slot_idx].buf.size;
+        let slot_h_src = self.slots[slot_idx].h_src;
+        let slot_mtp_pos = self.slots[slot_idx].mtp_pos;
+        let c = self.cache_layout();
+        let (cells, pooled) = self.parked_cache_layout(len);
+        let n = 2 * cells + pooled;
+        let total = n * self.caches.len() as u64 + slot_size;
+        self.gpu.check_budget(Heap::Host, total, self.park_keep)?;
+
+        let mut kv = Vec::with_capacity(self.caches.len());
+        for _ in &self.caches {
+            match self.gpu.buffer(Heap::Host, n) {
+                Ok(b) => kv.push(b),
+                Err(e) => {
+                    for b in kv {
+                        self.gpu.free(b);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let slot_buf = match self.gpu.buffer(Heap::Host, slot_size) {
+            Ok(b) => b,
+            Err(e) => {
+                for b in kv {
+                    self.gpu.free(b);
+                }
+                return Err(e);
+            }
+        };
+
+        let synced = if c.tiered() {
+            self.tier_sync(len)
+        } else {
+            Ok(())
+        };
+        let r = synced.and_then(|_| {
+            self.gpu.once(|r| {
+                for (i, (src, dst)) in self.caches.iter().zip(&kv).enumerate() {
+                    if c.tiered() {
+                        r.copy(&self.hosts[i], c.hk(), dst, 0, cells);
+                        r.copy(&self.hosts[i], c.hv(), dst, cells, cells);
+                    } else {
+                        r.copy(src, c.k(), dst, 0, cells);
+                        r.copy(src, c.v(), dst, cells, cells);
+                    }
+                    r.copy(src, c.pooled(), dst, 2 * cells, pooled);
+                }
+            })
+        });
+        if let Err(e) = r {
+            for b in kv {
+                self.gpu.free(b);
+            }
+            self.gpu.free(slot_buf);
+            return Err(e);
+        }
+        // SAFETY: GPU is idle after `gpu.once`; both host buffers are mapped, disjoint, and equal size.
+        unsafe {
+            let src_ptr = self.slots[slot_idx]
+                .buf
+                .mapped()
+                .expect("checkpoint host buffer is mapped");
+            let dst_ptr = slot_buf.mapped().expect("pinned checkpoint buffer is mapped");
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, slot_size as usize);
+        }
+        Ok(Parked {
+            len,
+            kv,
+            handed: false,
+            host: Vec::new(),
+            slots: vec![Slot {
+                len,
+                h_src: slot_h_src,
+                mtp_pos: slot_mtp_pos,
+                buf: slot_buf,
+            }],
+        })
+    }
+
     /// Copies everything the decoder holds of the first `len` positions into host memory (TODO 7.6): the
     /// K/V cells and pooled indexer keys of every attention cache (trunk and MTP, 12.7 KB per position
     /// with Q8_0 cells) — and hands over the checkpoints up to `len`, which carry the rest (recurrent

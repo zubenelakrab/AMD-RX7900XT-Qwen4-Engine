@@ -35,6 +35,9 @@ pub struct Stats {
     pub parked: bool,
     pub unparked: bool,
     pub swap_s: f64,
+    /// Two-level prefix cache (K-291): hit / saved the pinned system+tools prefix in host RAM.
+    pub pinned_hit: bool,
+    pub pinned_saved: bool,
     /// Wall seconds of each round (or plain step) of the generation phase, in order (TODO B2): the
     /// per-round latency whose spread the benchmarks report.
     pub round_s: Vec<f32>,

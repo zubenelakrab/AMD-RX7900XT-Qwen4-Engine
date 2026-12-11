@@ -10,6 +10,7 @@
 pub mod dflash;
 pub mod dump;
 pub mod ops;
+pub mod prefix_cache;
 pub mod vit;
 
 mod attn;
