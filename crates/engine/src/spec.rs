@@ -50,9 +50,18 @@ static DRAFT_VOCAB: &[u8] = include_bytes!("../../../data/draft_vocab.u32");
 /// frequent tokens. Give it to [`Decoder::set_shortlist`].
 pub fn draft_vocab(special: &[u32], n: usize) -> Vec<u32> {
     let mut v: Vec<u32> = special.iter().copied().filter(|&t| t < N_VOCAB).collect();
+    let owned = std::env::var("AMD_ENGINE_DRAFT_VOCAB")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|path| {
+            let b = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("AMD_ENGINE_DRAFT_VOCAB={path}: {e}"));
+            eprintln!("engine: draft_vocab override {path} ({} ids)", b.len() / 4);
+            b
+        });
+    let raw: &[u8] = owned.as_deref().unwrap_or(DRAFT_VOCAB);
     v.extend(
-        DRAFT_VOCAB
-            .chunks_exact(4)
+        raw.chunks_exact(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .take(n),
     );
