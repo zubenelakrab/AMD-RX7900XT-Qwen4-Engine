@@ -235,9 +235,23 @@ fn serve(
                     "engine: n-gram table locked in RAM after {:.1} s",
                     t.elapsed().as_secs_f64()
                 ),
-                Err(e) => eprintln!(
-                    "engine: n-gram table not locked ({e}); raise LimitMEMLOCK for this service"
-                ),
+                Err(e) => {
+                    eprintln!(
+                        "engine: n-gram table not locked ({e}); raise LimitMEMLOCK for this service"
+                    );
+                    // without the lock every first touch of a row is a page fault (≈ 2 µs, 16 rows a
+                    // token): map the whole table once instead
+                    if std::env::var("AMD_ENGINE_PLE_POPULATE").as_deref() == Ok("1") {
+                        let t = Instant::now();
+                        match w.model.populate(&w.ple_table.t) {
+                            Ok(()) => eprintln!(
+                                "engine: n-gram table mapped after {:.1} s",
+                                t.elapsed().as_secs_f64()
+                            ),
+                            Err(e) => eprintln!("engine: n-gram table not mapped ({e})"),
+                        }
+                    }
+                }
             }
             r.is_ok()
         }));

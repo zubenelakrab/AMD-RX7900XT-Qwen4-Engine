@@ -171,6 +171,14 @@ impl Model {
     pub fn unlock(&self, t: &TensorInfo) -> std::io::Result<()> {
         self.files[t.shard].mmap.unlock()
     }
+    /// Maps every page of the shard that holds `t` into this process (`MADV_POPULATE_READ`, reading
+    /// what is not cached yet) without pinning it. Where [`Model::lock`] fails on `RLIMIT_MEMLOCK`, this
+    /// still removes the page fault behind the first touch of each n-gram row.
+    pub fn populate(&self, t: &TensorInfo) -> std::io::Result<()> {
+        self.files[t.shard]
+            .mmap
+            .advise(memmap2::Advice::PopulateRead)
+    }
     /// Raw bytes of rows `[r0, r0 + n)` of a tensor viewed as a 2-D matrix of `row_len` columns.
     pub fn rows(&self, t: &TensorInfo, r0: u64, n: u64) -> &[u8] {
         assert!(

@@ -105,7 +105,7 @@ fn main() {
     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
     let text = gguf::locate::prompt(&prompt);
     let ids = tok.encode(&text, true);
-    let need = depths.iter().max().unwrap() + 2 * 4 * rounds + 3 * 4 * rounds + 8;
+    let need = depths.iter().max().unwrap() + 2 * 4 * rounds + 3 * 4 * rounds + 4 * 4 * rounds + 8;
     assert!(
         ids.len() >= need,
         "{prompt}: {} tokens, need {need}",
@@ -235,7 +235,7 @@ fn main() {
             ([s(t0, t1), s(t1, t2), s(t2, t3), s(t0, t3)], td, tw)
         };
         let mut measured = Vec::new();
-        for cols in [2usize, 3] {
+        for cols in [2usize, 3, 4] {
             // warm-up (records the commands)
             for _ in 0..4 {
                 round(&mut dec, &mut pos, cols);
@@ -330,7 +330,7 @@ fn main() {
             })
             .collect();
         let mut ablation = Vec::new();
-        for cols in [2usize, 3] {
+        for cols in [2usize, 3, 4] {
             let mut v: Vec<Vec<f64>> = vec![Vec::new(); skips.len()];
             for i in 0..reps {
                 let q = pos - 4 * (i + 1);
@@ -387,8 +387,8 @@ fn main() {
                     100.0 * (full - us) / wall[3]
                 );
             }
-            println!("per-dispatch timestamps (µs per round, dispatches), top 16:");
-            for (l, us, n) in labels.iter().take(16) {
+            println!("per-dispatch timestamps (µs per round, dispatches), top 48:");
+            for (l, us, n) in labels.iter().take(48) {
                 println!("  {l:<34} {us:7.0}  {n}");
             }
             jl.row(json!({
