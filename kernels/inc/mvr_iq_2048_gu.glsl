@@ -1,10 +1,11 @@
 // Fused MoE gate + up + swiglu rows-walking kernel for K = 2048 (AMD_ENGINE_MVR_IQ_FUSED_GU=1, opt-in).
-// Loads iq_lds and activations xr[8] ONCE, overlaps gate+up W16 loads, writes silu(gate)*up directly to s.h.
+// Loads iq_lds and activations xr[8] ONCE, evaluates gate then up sequentially per row (zero extra VGPR pressure),
+// and writes silu(gate)*up directly to s.h, eliminating 39 dispatches + 39 swiglu + 39 barriers.
 #include "common.glsl"
 #include "iq_lut.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-#define ITER_MAX 32u
+#define ITER_MAX 16u
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t w_gate;
@@ -51,16 +52,21 @@ void main() {
 
     for (uint i = 0u; i < iters; i++) {
         uint row = r0 + stream + 4u * i;
-        uint rc = min(row, p.rows - 1u);
-        uint64_t roff = uint64_t(rc) * uint64_t(p.row_bytes);
-        IqRaw rg = iq_load_sub32(wag + roff, is);
-        IqRaw ru = iq_load_sub32(wau + roff, is);
+        uint64_t roff = uint64_t(min(row, p.rows - 1u)) * uint64_t(p.row_bytes);
 
-        float vg = row < rend ? iq_eval_sub32(rg, is, xr) : 0.0;
+        float vg = 0.0;
+        if (row < rend) {
+            IqRaw rg = iq_load_sub32(wag + roff, is);
+            vg = iq_eval_sub32(rg, is, xr);
+        }
         for (uint o = 16u; o > 0u; o >>= 1u) vg += subgroupShuffleXor(vg, o);
         if ((t & 31u) == 0u) pwg[i * 8u + wave] = vg;
 
-        float vu = row < rend ? iq_eval_sub32(ru, is, xr) : 0.0;
+        float vu = 0.0;
+        if (row < rend) {
+            IqRaw ru = iq_load_sub32(wau + roff, is);
+            vu = iq_eval_sub32(ru, is, xr);
+        }
         for (uint o = 16u; o > 0u; o >>= 1u) vu += subgroupShuffleXor(vu, o);
         if ((t & 31u) == 0u) pwu[i * 8u + wave] = vu;
     }

@@ -62,7 +62,7 @@ pub struct Shapes {
     /// 4) these skeleton shapes run with the lanes and threads named here, each lane standing in for the
     /// lanes of the shape's own form (`VLPR` in `inc/matvec.glsl`): the same bits as at fewer columns.
     /// The lanes must divide the own form's lanes.
-    pub narrow: [Option<Rule>; 4],
+    pub narrow: [Option<Rule>; 8],
     pub narrow_cols: u32,
     /// `AMD_ENGINE_MVR_IQ_FAST=1` (opt-in, default off): W16 wide loads + branchless sign-XOR + AHEAD=2 + tuned rpg for SC117 mvr_iq*.
     pub mvr_iq_fast: bool,
@@ -72,10 +72,21 @@ pub struct Shapes {
 /// The default of [`Shapes::narrow`] (TODO K5, second run: −1.1 … −2.0 % of a 4-column window; `attn_q` 16 →
 /// 4 lanes, the Q8_0 matrices with K 2048 and 512 rows 32 → 8, the shared down 8 → 4). `MV_NARROW=` (empty)
 /// turns it off.
-const NARROW: [Option<Rule>; 4] = [
+const NARROW: [Option<Rule>; 8] = [
     q8_rule(2048, 8192, 4, 256),
     q8_rule(2048, 512, 8, 64),
     q8_rule(512, 2048, 4, 256),
+    None, None, None, None, None,
+];
+
+const NARROW_SC117: [Option<Rule>; 8] = [
+    q8_rule(2048, 8192, 4, 256),
+    q8_rule(2048, 512, 8, 64),
+    q8_rule(512, 2048, 4, 256),
+    Some(Rule { ty: GgmlType::Q4_K, k: 2048, rows: 12288, lpr: 16, wg: 256 }),
+    Some(Rule { ty: GgmlType::Q4_K, k: 2048, rows: 8192, lpr: 16, wg: 256 }),
+    Some(Rule { ty: GgmlType::Q4_K, k: 4096, rows: 2048, lpr: 16, wg: 256 }),
+    None,
     None,
 ];
 
@@ -158,7 +169,7 @@ impl Shapes {
         narrow: NARROW,
         narrow_cols: 4,
         mvr_iq_fast: false,
-        mvr_iq_rpg: [64, 256],
+        mvr_iq_rpg: [32, 128],
     };
 
     /// The defaults with the environment's overrides, read once per process.
@@ -193,8 +204,14 @@ impl Shapes {
                 wave4: env_u32("MV_WAVE4").or(d.wave4),
                 wg: env_u32("MV_WG"),
                 rules: parse_rules(&std::env::var("MV_RULES").unwrap_or_default()),
-                narrow: std::env::var("MV_NARROW").map_or(d.narrow, |v| parse_rules(&v)),
-                narrow_cols: env_u32("MV_NARROW_COLS").unwrap_or(d.narrow_cols),
+                narrow: match std::env::var("MV_NARROW") {
+                    Ok(v) => parse_rules(&v),
+                    Err(_) if std::env::var("AMD_ENGINE_DENSE_VLPR").as_deref() == Ok("1") => NARROW_SC117,
+                    Err(_) => d.narrow,
+                },
+                narrow_cols: env_u32("MV_NARROW_COLS").unwrap_or(
+                    if std::env::var("AMD_ENGINE_DENSE_VLPR").as_deref() == Ok("1") { 2 } else { d.narrow_cols }
+                ),
                 mvr_iq_fast: std::env::var("AMD_ENGINE_MVR_IQ_FAST").as_deref() == Ok("1"),
                 mvr_iq_rpg: [
                     env_u32("MVR_IQ_RPG_2048").unwrap_or(d.mvr_iq_rpg[0]),
