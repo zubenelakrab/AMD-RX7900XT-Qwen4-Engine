@@ -85,9 +85,58 @@ impl Depth {
     }
 }
 
+/// Per request. The first prediction remains observable even in shallow mode.
+#[derive(Default)]
+pub(super) struct DraftHistory {
+    hits: u16,
+    seen: u8,
+    shallow: bool,
+}
+
+impl DraftHistory {
+    pub(super) fn observe(&mut self, hit: bool) {
+        self.hits = self.hits << 1 | u16::from(hit);
+        self.seen = (self.seen + 1).min(16);
+        if self.seen == 16 {
+            match self.hits.count_ones() {
+                0..=6 => self.shallow = true,
+                10.. => self.shallow = false,
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn limit(&self, drafts: usize) -> usize {
+        if self.shallow { drafts.min(1) } else { drafts }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shallow_mode_warms_up_and_recovers() {
+        let mut h = DraftHistory::default();
+        for i in 0..16 {
+            assert_eq!(h.limit(3), 3);
+            h.observe(i >= 10);
+        }
+        assert_eq!(h.limit(3), 1);
+        assert_eq!(h.limit(0), 0);
+        for _ in 0..3 {
+            h.observe(true);
+            assert_eq!(h.limit(3), 1);
+        }
+        h.observe(true);
+        assert_eq!(h.limit(3), 3);
+        for _ in 0..9 {
+            h.observe(false);
+            assert_eq!(h.limit(2), 2);
+        }
+        h.observe(false);
+        assert_eq!(h.limit(2), 1);
+    }
 
     #[test]
     fn policies() {

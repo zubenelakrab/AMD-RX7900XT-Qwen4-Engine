@@ -8,7 +8,7 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
       [--device INDEX|NAME] [--list-devices]
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
       [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
-      [--suffix auto|K | --no-suffix] [--shortlist 40960] [--draft-vocab stock|q4x-pl|FILE] [--prefix-cache-mb 0] [--prefill f16|dense|split]
+      [--suffix auto|hybrid[:K]|K | --no-suffix] [--shortlist 40960] [--draft-vocab stock|q4x-pl|FILE] [--prefix-cache-mb 0] [--prefill f16|dense|split]
       [--round-log FILE]
 
 Model and endpoint
@@ -35,7 +35,7 @@ Generation (the defaults are the measured configuration)
   --margins A,B[,C]    acceptance margins of the drafts (0.5,1); --no-margins: none
   --call-margins A,B,C inside tool calls: 3 MTP drafts verified by these margins (0.5,1,2 with --suffix
                        auto); --no-call-margins: the --spec / --margins policy there too
-  --suffix auto|K      draft from an earlier occurrence of the last K tokens (auto); --no-suffix: never
+  --suffix SPEC        prompt copying: auto, hybrid[:K] (long match + cooldown), K >= 3, or off
   --shortlist N        size of the draft vocabulary (40960)
   --draft-vocab SPEC   draft shortlist source: stock (default), q4x-pl, or .u32 file
   --prefix-cache-mb N  two-level VRAM+RAM prefix cache budget in MiB with system+tools pinning (0 = off)
@@ -49,6 +49,8 @@ Environment
   AMD_ENGINE_MODEL     path of the model's first shard (see --model)
   AMD_ENGINE_DEVICE    the card to open (see --device)
   AMD_ENGINE_DRAFT_VOCAB  draft shortlist source (see --draft-vocab; unset = stock)
+  AMD_ENGINE_SUFFIX    default when --suffix and --no-suffix are absent (auto)
+  AMD_ENGINE_ADAPT_MTP 1 = shorten gated MTP3 on low first-draft acceptance (default off)
   AMD_ENGINE_PREFIX_CACHE_MB  L2 host-RAM prefix cache budget in MiB (see --prefix-cache-mb; 0 = off)
   PF_MAX_TOK           prompt tokens per prefill chunk, a multiple of 64 up to 2048 (1024);
                        2048 is faster on a long prompt and needs more VRAM

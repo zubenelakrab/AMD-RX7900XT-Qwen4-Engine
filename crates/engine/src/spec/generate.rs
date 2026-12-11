@@ -172,6 +172,10 @@ pub fn generate_in(
     let mut region = cfg.suffix.map_or(suffix::Region::Answer, |p| {
         p.track(suffix::Region::Answer, prompt)
     });
+    let mut suffix_cooldown = 0u8;
+    let mut history = (matches!(cfg.depth, Depth::Margins3(_))
+        && std::env::var("AMD_ENGINE_ADAPT_MTP").as_deref() == Ok("1"))
+        .then(depth::DraftHistory::default);
     st.prompt_s = t0.elapsed().as_secs_f64();
 
     // seq = every token with a known id; seq[pos0] = id_last is the next one the trunk decodes
@@ -269,21 +273,27 @@ pub fn generate_in(
             }
             continue;
         }
-        // TODO C3: a long enough earlier match proposes the drafts instead of the MTP block
+        // TODO C3 / K-289: a long enough earlier match proposes the drafts instead of the MTP block
         let proposal = cfg.suffix.and_then(|pol| {
             region = pol.track(region, &seq[index.len()..]);
             index.feed(&seq[index.len()..]);
             let kmin = pol.min_k[region as usize]?;
+            if suffix_cooldown != 0 {
+                return None;
+            }
             let cap = (MAX_COLS - 1).min(left - 1).min(room - 1);
-            index.propose(cap).filter(|p| p.k >= kmin)
+            index
+                .propose_until(cap, kmin)
+                .filter(|p| pol.accept_proposal(region, p, cap, suffix_cooldown))
         });
         let source = match proposal {
             Some(_) => DraftSource::Suffix,
             None => DraftSource::Mtp,
         };
-        let match_k = proposal.as_ref().map_or(0, |p| p.k as u8);
+        let match_k = proposal.as_ref().map_or(0, |p| p.k.min(u8::MAX as usize) as u8);
         let dpol = cfg.suffix.map_or(cfg.depth, |p| p.depth(region, cfg.depth));
-        let depth = dpol.drafts().min(left - 1).min(room - 1);
+        let cap = dpol.drafts().min(left - 1).min(room - 1);
+        let depth = history.as_ref().map_or(cap, |h| h.limit(cap));
         let pr = Probe::start(dec);
         // with a proposal the MTP cache still takes this position's cell (and the last window's
         // accepted columns), so that a later MTP round finds it level with the sequence
@@ -376,6 +386,16 @@ pub fn generate_in(
         st.accepted += n_cols - 1;
         if source == DraftSource::Suffix {
             st.suffix_accepted += n_cols - 1;
+            if n_cols == 1 {
+                suffix_cooldown = cfg.suffix.map_or(0, |p| p.reject_cooldown);
+            } else {
+                suffix_cooldown = 0;
+            }
+        } else {
+            suffix_cooldown = suffix_cooldown.saturating_sub(1);
+            if let Some(h) = &mut history {
+                h.observe(n_cols > 1);
+            }
         }
         eog = v.eog;
         for &t in &taken {

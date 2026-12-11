@@ -90,8 +90,14 @@ impl SuffixIndex {
     }
 
     /// Up to `max` tokens that followed the most recent earlier occurrence of the longest suffix of
-    /// [`KMIN`] ..= [`KMAX`] tokens; `None` without one.
+    /// at least [`KMIN`] tokens; `None` without one. Match length capped at [`KMAX`].
     pub fn propose(&mut self, max: usize) -> Option<Proposal> {
+        self.propose_until(max, KMAX)
+    }
+
+    // Do not rescan the entire prefix at every step of a long copy. Only a
+    // threshold beyond the indexed grams needs extra comparisons.
+    pub(super) fn propose_until(&mut self, max: usize, threshold: usize) -> Option<Proposal> {
         let n = self.toks.len();
         if n < KMIN + 1 || max == 0 {
             return None;
@@ -103,9 +109,17 @@ impl SuffixIndex {
             if let Some(&e) = self.maps[k - KMIN].get(&hash(gram)) {
                 let e = e as usize;
                 if self.toks[e + 1 - k..=e] == *gram {
+                    let mut exact_k = k;
+                    if k == KMAX {
+                        while exact_k < threshold && exact_k <= e
+                            && self.toks[e - exact_k] == self.toks[n - 1 - exact_k]
+                        {
+                            exact_k += 1;
+                        }
+                    }
                     let end = (e + 1 + max).min(n);
                     return Some(Proposal {
-                        k,
+                        k: exact_k,
                         tokens: self.toks[e + 1..end].to_vec(),
                     });
                 }
@@ -133,7 +147,7 @@ impl Region {
     }
 }
 
-/// When a suffix proposal replaces the MTP drafts of a round (TODO C4).
+/// When a suffix proposal replaces the MTP drafts of a round (TODO C4 / K-289).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SuffixPolicy {
     /// Shortest match that is used, per [`Region`] (thinking, answer, tool call); `None` = never.
@@ -145,6 +159,59 @@ pub struct SuffixPolicy {
     /// `None` = the same everywhere. Z5: depth 3 + 0.5 / 1 / 2 commits 9.8–9.9 % more tokens per ms than
     /// depth 2 + 0.5 / 1 in MTP rounds of tool calls, −1 … +0.2 % in thinking, −2.5 % in answer text.
     pub call_depth: Option<super::Depth>,
+    /// Minimum continuation tokens required to replace MTP (`0` = any non-empty proposal, stock `sc117`;
+    /// `3` in K-289 `hybrid` mode so short 1–2 token tails fall back to MTP2).
+    pub min_draft: usize,
+    /// Rounds to fall back to MTP after a suffix round with 0 accepted drafts (`0` = stock `sc117`;
+    /// `2` in K-289 `hybrid` mode to avoid repeated misses across an edit hunk).
+    pub reject_cooldown: u8,
+}
+
+/// Parsed CLI / `AMD_ENGINE_SUFFIX` specification (K-289).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuffixSpec {
+    Off,
+    Auto,
+    Uniform(usize),
+    /// Opt-in K-289 long-match hybrid policy (`hybrid[:K]`, default `K = 10`).
+    Hybrid(usize),
+}
+
+impl SuffixSpec {
+    pub const DEFAULT_HYBRID_K: usize = 10;
+
+    pub fn parse(raw: &str) -> Result<SuffixSpec, String> {
+        let s = raw.trim();
+        let low = s.to_ascii_lowercase();
+        match low.as_str() {
+            "off" | "none" | "0" | "false" => Ok(SuffixSpec::Off),
+            "auto" => Ok(SuffixSpec::Auto),
+            "hybrid" => Ok(SuffixSpec::Hybrid(Self::DEFAULT_HYBRID_K)),
+            _ if low.starts_with("hybrid:") => {
+                let k_str = &s[7..];
+                let k = k_str
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&k| k >= KMIN)
+                    .ok_or_else(|| {
+                        format!("suffix {s:?}: hybrid:K requires K >= {KMIN}")
+                    })?;
+                Ok(SuffixSpec::Hybrid(k))
+            }
+            _ => {
+                let k = s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&k| k >= KMIN)
+                    .ok_or_else(|| {
+                        format!(
+                            "suffix {s:?}: expected off, auto, hybrid[:K], or a match length >= {KMIN}"
+                        )
+                    })?;
+                Ok(SuffixSpec::Uniform(k))
+            }
+        }
+    }
 }
 
 impl SuffixPolicy {
@@ -161,6 +228,8 @@ impl SuffixPolicy {
             min_k: [Some(k); 3],
             marks: None,
             call_depth: None,
+            min_draft: 0,
+            reject_cooldown: 0,
         }
     }
 
@@ -175,7 +244,37 @@ impl SuffixPolicy {
             min_k: Self::AUTO,
             marks: Some(marks),
             call_depth: Some(super::Depth::Margins3(Self::CALL_MARGINS)),
+            min_draft: 0,
+            reject_cooldown: 0,
         }
+    }
+
+    /// Opt-in K-289 long-match hybrid policy (`--suffix hybrid[:K]` / `AMD_ENGINE_SUFFIX=hybrid[:K]`):
+    /// copies from the prompt/history ONLY on a long match (`k >= k_long` in answer text, `>= 6` in
+    /// tool calls, never in thinking), requires a full 3-token continuation (`min_draft = 3` when
+    /// window capacity allows) to beat MTP2's 2-token draft, and backs off to MTP2 for 2 rounds after
+    /// a 0-accept suffix miss (e.g. across an edited hunk).
+    pub fn hybrid(marks: [u32; 4], k_long: usize) -> SuffixPolicy {
+        SuffixPolicy {
+            min_k: [None, Some(k_long.max(KMIN)), Some(6.min(k_long.max(KMIN)))],
+            marks: Some(marks),
+            call_depth: Some(super::Depth::Margins3(Self::CALL_MARGINS)),
+            min_draft: 3,
+            reject_cooldown: 2,
+        }
+    }
+
+    /// Decides whether `p` should replace MTP given window draft capacity `cap` and active cooldown.
+    #[inline]
+    pub fn accept_proposal(&self, region: Region, p: &Proposal, cap: usize, cooldown: u8) -> bool {
+        if cooldown > 0 {
+            return false;
+        }
+        let Some(kmin) = self.min_k[region as usize] else {
+            return false;
+        };
+        let need_len = self.min_draft.min(cap).max(1);
+        p.k >= kmin && p.tokens.len() >= need_len
     }
 
     /// The depth policy of an MTP round in `region` ([`SuffixPolicy::call_depth`] inside a tool call, TODO
@@ -362,5 +461,51 @@ mod tests {
                 tokens: vec![4]
             })
         );
+    }
+
+    #[test]
+    fn long_match_extends_past_kmax_and_hybrid_gating() {
+        let mut s = SuffixIndex::default();
+        // Prompt: 20-token file prefix + unique edit marker + tail
+        let file_a: Vec<u32> = (100..120).collect();
+        let mut seq = file_a.clone();
+        seq.extend([999, 998, 997]);
+        // Model starts rewriting the same file: first 12 tokens match
+        seq.extend(&file_a[..12]);
+        s.feed(&seq);
+        let p = s.propose_until(3, 12).expect("should match 12-token suffix");
+        assert_eq!(s.propose_until(3, 10).unwrap().k, 10);
+        assert_eq!(s.propose(3).unwrap().k, KMAX);
+        assert_eq!(p.k, 12, "match length must extend past KMAX=8");
+        assert_eq!(p.tokens, vec![112, 113, 114]);
+
+        let pol = SuffixPolicy::hybrid([10, 11, 12, 13], 10);
+        assert!(pol.accept_proposal(Region::Answer, &p, 3, 0));
+        assert!(!pol.accept_proposal(Region::Answer, &p, 3, 1), "cooldown blocks suffix");
+        assert!(!pol.accept_proposal(Region::Think, &p, 3, 0), "think never uses suffix");
+
+        // Short 8-token match rejected by hybrid(10), accepted by auto(8)
+        let short_p = Proposal { k: 8, tokens: vec![1, 2, 3] };
+        assert!(!pol.accept_proposal(Region::Answer, &short_p, 3, 0));
+        let auto_pol = SuffixPolicy::auto([10, 11, 12, 13]);
+        assert!(auto_pol.accept_proposal(Region::Answer, &short_p, 3, 0));
+
+        // 1-token tail rejected by hybrid(min_draft=3) when cap=3, accepted by stock auto
+        let tail_p = Proposal { k: 12, tokens: vec![42] };
+        assert!(!pol.accept_proposal(Region::Answer, &tail_p, 3, 0));
+        assert!(auto_pol.accept_proposal(Region::Answer, &tail_p, 3, 0));
+    }
+
+    #[test]
+    fn suffix_spec_parsing() {
+        assert_eq!(SuffixSpec::parse("off").unwrap(), SuffixSpec::Off);
+        assert_eq!(SuffixSpec::parse("0").unwrap(), SuffixSpec::Off);
+        assert_eq!(SuffixSpec::parse("auto").unwrap(), SuffixSpec::Auto);
+        assert_eq!(SuffixSpec::parse("12").unwrap(), SuffixSpec::Uniform(12));
+        assert_eq!(SuffixSpec::parse("hybrid").unwrap(), SuffixSpec::Hybrid(10));
+        assert_eq!(SuffixSpec::parse("hybrid:14").unwrap(), SuffixSpec::Hybrid(14));
+        assert!(SuffixSpec::parse("2").is_err());
+        assert!(SuffixSpec::parse("hybrid:2").is_err());
+        assert!(SuffixSpec::parse("bad").is_err());
     }
 }

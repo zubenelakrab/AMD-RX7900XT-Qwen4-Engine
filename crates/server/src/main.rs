@@ -93,22 +93,17 @@ fn main() {
         margins = Some(v);
     }
     opt.depth = engine::spec::Depth::from_parts(n, margins.as_deref());
-    // `auto` (the default since TODO C4) needs the marker ids: resolved once the model file is open
-    let suffix_arg = if a.iter().any(|x| x == "--no-suffix") {
-        None
+    // `auto` (the default since TODO C4) and `hybrid[:K]` (K-289) need the marker ids once the model opens.
+    // CLI `--no-suffix` / `--suffix` override `AMD_ENGINE_SUFFIX`; unset keeps stock `sc117` (`auto`).
+    let suffix_spec = if a.iter().any(|x| x == "--no-suffix") {
+        engine::spec::suffix::SuffixSpec::Off
     } else {
-        Some(arg("--suffix").unwrap_or_else(|| "auto".into()))
+        let raw = arg("--suffix")
+            .or_else(|| std::env::var("AMD_ENGINE_SUFFIX").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "auto".into());
+        engine::spec::suffix::SuffixSpec::parse(&raw).unwrap_or_else(|e| die(e))
     };
-    if let Some(k) = suffix_arg.as_deref().filter(|&k| k != "auto") {
-        let k = k
-            .parse()
-            .ok()
-            .filter(|&k| k >= engine::spec::suffix::KMIN)
-            .unwrap_or_else(|| {
-                die(format!(
-                    "--suffix {k}: auto or a match length of at least 3"
-                ))
-            });
+    if let engine::spec::suffix::SuffixSpec::Uniform(k) = suffix_spec {
         opt.suffix = Some(engine::spec::suffix::SuffixPolicy::uniform(k));
     }
     opt.shortlist = parsed("--shortlist", "40960")
@@ -217,18 +212,37 @@ fn main() {
             mtp.name()
         );
     }
-    if suffix_arg.as_deref() == Some("auto") {
-        let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap_or_else(|e| die(e));
-        let id = |s: &str| {
-            tok.token_id(s)
-                .unwrap_or_else(|| die(format!("no token {s}")))
-        };
-        opt.suffix = Some(engine::spec::suffix::SuffixPolicy::auto([
-            id("<think>"),
-            id("</think>"),
-            id("<tool_call>"),
-            id("</tool_call>"),
-        ]));
+    match suffix_spec {
+        engine::spec::suffix::SuffixSpec::Auto => {
+            let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap_or_else(|e| die(e));
+            let id = |s: &str| {
+                tok.token_id(s)
+                    .unwrap_or_else(|| die(format!("no token {s}")))
+            };
+            opt.suffix = Some(engine::spec::suffix::SuffixPolicy::auto([
+                id("<think>"),
+                id("</think>"),
+                id("<tool_call>"),
+                id("</tool_call>"),
+            ]));
+        }
+        engine::spec::suffix::SuffixSpec::Hybrid(k_long) => {
+            let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap_or_else(|e| die(e));
+            let id = |s: &str| {
+                tok.token_id(s)
+                    .unwrap_or_else(|| die(format!("no token {s}")))
+            };
+            opt.suffix = Some(engine::spec::suffix::SuffixPolicy::hybrid(
+                [
+                    id("<think>"),
+                    id("</think>"),
+                    id("<tool_call>"),
+                    id("</tool_call>"),
+                ],
+                k_long,
+            ));
+        }
+        engine::spec::suffix::SuffixSpec::Off | engine::spec::suffix::SuffixSpec::Uniform(_) => {}
     }
     if a.iter().any(|x| x == "--no-call-margins") {
         if let Some(p) = opt.suffix.as_mut() {
