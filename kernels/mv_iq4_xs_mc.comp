@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Mat-vec skeleton with multi-column decode-once unit decoder (iq4_xs), gated by AMD_ENGINE_MV_DECODE_ONCE=1.
+#include "common.glsl"
+#include "matvec.glsl"
+#include "unit_iq4_xs_mc.glsl"

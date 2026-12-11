@@ -206,14 +206,24 @@ impl MatVec {
         })
     }
 
-    fn spirv(ty: GgmlType) -> (&'static str, &'static [u8]) {
+    fn decode_once_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("AMD_ENGINE_MV_DECODE_ONCE").as_deref() == Ok("1"))
+    }
+
+    fn spirv(ty: GgmlType, cols: u32) -> (&'static str, &'static [u8]) {
+        let mc = cols > 1 && Self::decode_once_enabled();
         match ty {
             GgmlType::F32 => ("mv_f32", kernels::MV_F32),
             GgmlType::BF16 => ("mv_bf16", kernels::MV_BF16),
             GgmlType::Q8_0 => ("mv_q8_0", kernels::MV_Q8_0),
+            GgmlType::Q4_K if mc => ("mv_q4_k_mc", kernels::MV_Q4_K_MC),
             GgmlType::Q4_K => ("mv_q4_k", kernels::MV_Q4_K),
+            GgmlType::Q5_K if mc => ("mv_q5_k_mc", kernels::MV_Q5_K_MC),
             GgmlType::Q5_K => ("mv_q5_k", kernels::MV_Q5_K),
+            GgmlType::Q6_K if mc => ("mv_q6_k_mc", kernels::MV_Q6_K_MC),
             GgmlType::Q6_K => ("mv_q6_k", kernels::MV_Q6_K),
+            GgmlType::IQ4_XS if mc => ("mv_iq4_xs_mc", kernels::MV_IQ4_XS_MC),
             GgmlType::IQ4_XS => ("mv_iq4_xs", kernels::MV_IQ4_XS),
             GgmlType::IQ3_S => ("mv_iq3_s", kernels::MV_IQ3_S),
             GgmlType::IQ3_XXS => ("mv_iq3_xxs", kernels::MV_IQ3_XXS),
@@ -387,7 +397,7 @@ impl MatVec {
         let idx = match ks.iter().position(|e| e.0 == key) {
             Some(i) => i,
             None => {
-                let (name, spv) = Self::spirv(ty);
+                let (name, spv) = Self::spirv(ty, bt.cols);
                 let k = r
                     .gpu()
                     .kernel(name, spv, sh.wave, &[lpr, wg, unroll as u32, bt.cols, vlpr])
