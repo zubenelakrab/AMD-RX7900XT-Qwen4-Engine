@@ -47,6 +47,27 @@ pub struct MvArgs {
 }
 unsafe impl Args for MvArgs {}
 
+/// Push-constant block of `mvr_iq_2048_gu.glsl` (88 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MvGuArgs {
+    pub w_gate: u64,
+    pub w_up: u64,
+    pub x: u64,
+    pub y: u64,
+    pub row_bytes: u32,
+    pub rows: u32,
+    pub x_div: u32,
+    pub pad: u32,
+    pub ids: u64,
+    pub w_gate_stride: u64,
+    pub w_up_stride: u64,
+    pub x_stride: u32,
+    pub y_stride: u32,
+    pub lut: u64,
+}
+unsafe impl Args for MvGuArgs {}
+
 pub const TYPES: [GgmlType; 13] = [
     GgmlType::F32,
     GgmlType::BF16,
@@ -425,6 +446,71 @@ impl MatVec {
                 lut: self.iq_lut.addr,
         };
         r.dispatch(kern, [rows.div_ceil(rpw), bt.slots, 1], &args);
+    }
+
+    pub fn fused_gu_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("AMD_ENGINE_MVR_IQ_FUSED_GU").as_deref() == Ok("1"))
+    }
+
+    /// Fused MoE gate + up + swiglu for K=2048 SC117 IQ routed experts (opt-in `AMD_ENGINE_MVR_IQ_FUSED_GU=1`).
+    /// Returns true if recorded, false to fall back to separate gate, up, swiglu.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_mvr_iq_gu(
+        &self,
+        r: &mut Recorder<'_>,
+        ty: GgmlType,
+        w_gate: u64,
+        w_up: u64,
+        w_gate_stride: u64,
+        w_up_stride: u64,
+        rows: u32,
+        x: u64,
+        y: u64,
+        bt: &Batch,
+    ) -> bool {
+        if !Self::fused_gu_enabled() || !self.rows_kernels || self.shapes.dedup || rows < 64 {
+            return false;
+        }
+        let (name, spv): (&'static str, &'static [u8]) = match ty {
+            GgmlType::IQ3_S => ("mvr_iq3_s_2048_gu", kernels::MVR_IQ3_S_2048_GU),
+            GgmlType::IQ3_XXS => ("mvr_iq3_xxs_2048_gu", kernels::MVR_IQ3_XXS_2048_GU),
+            GgmlType::IQ2_S => ("mvr_iq2_s_2048_gu", kernels::MVR_IQ2_S_2048_GU),
+            GgmlType::IQ2_XS => ("mvr_iq2_xs_2048_gu", kernels::MVR_IQ2_XS_2048_GU),
+            GgmlType::IQ2_XXS => ("mvr_iq2_xxs_2048_gu", kernels::MVR_IQ2_XXS_2048_GU),
+            _ => return false,
+        };
+        let width = if bt.ids != 0 { bt.slots / 8 } else { bt.cols };
+        let wave = self.shapes.wave4.filter(|_| width == 4).unwrap_or(self.shapes.wave);
+        let rpg = self.shapes.mvr_iq_rpg[0];
+        let key: Variant = (ty, 1, rpg, true, 1, wave, 99);
+        let mut ks = self.kernels.borrow_mut();
+        let idx = match ks.iter().position(|e| e.0 == key) {
+            Some(i) => i,
+            None => {
+                let k = r.gpu().kernel(name, spv, wave, &[]).expect("mvr_iq_gu pipeline");
+                ks.push((key, k));
+                ks.len() - 1
+            }
+        };
+        let args = MvGuArgs {
+            w_gate,
+            w_up,
+            x,
+            y,
+            row_bytes: ty.row_bytes(2048) as u32,
+            rows,
+            x_div: bt.x_div,
+            pad: 0,
+            ids: bt.ids,
+            w_gate_stride,
+            w_up_stride,
+            x_stride: bt.x_stride,
+            y_stride: bt.y_stride,
+            lut: self.iq_lut.addr,
+        };
+        r.dispatch(&ks[idx].1, [rows.div_ceil(rpg), bt.slots, 1], &args);
+        true
     }
 
     pub fn destroy(self, gpu: &Gpu) {

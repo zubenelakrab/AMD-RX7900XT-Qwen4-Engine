@@ -286,19 +286,39 @@ impl MoeKernels {
             x_div: N_USED,
             ..Batch::ONE
         };
+        let mut fused_gu = false;
         if routed {
-            mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, x, s.g, &gu(&w.gate));
-            mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
+            if w.gate.ty == w.up.ty
+                && mv.record_mvr_iq_gu(
+                    r,
+                    w.gate.ty,
+                    w.gate.addr,
+                    w.up.addr,
+                    w.gate.stride,
+                    w.up.stride,
+                    FF,
+                    x,
+                    s.h,
+                    &gu(&w.gate),
+                )
+            {
+                fused_gu = true;
+            } else {
+                mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, x, s.g, &gu(&w.gate));
+                mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
+            }
         }
         if shared {
             one(r, &w.sh_down, FF as u64, 2048, s.sh, s.sy);
         }
         r.barrier();
-        // 4. routed activation
-        if routed {
-            self.swiglu(r, s.g, s.u, s.h, cols * N_USED * FF);
+        // 4. routed activation (skipped when fused into gate+up)
+        if !fused_gu {
+            if routed {
+                self.swiglu(r, s.g, s.u, s.h, cols * N_USED * FF);
+            }
+            r.barrier();
         }
-        r.barrier();
         // 5. routed down
         if routed {
             mv.record_batch(
