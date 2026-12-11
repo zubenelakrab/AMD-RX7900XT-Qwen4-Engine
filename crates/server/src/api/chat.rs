@@ -228,6 +228,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         head: [Option<String>; 2],
         id: String,
         created: u64,
+        merge: usize,
         _guard: CancelOnDrop,
     }
     impl St {
@@ -249,7 +250,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
             let s = match self.head[i].take() {
                 Some(mut h) => {
                     h.push_str(s);
-                    if !flush && h.len() < MERGE {
+                    if !flush && h.len() < self.merge {
                         self.head[i] = Some(h);
                         return;
                     }
@@ -263,6 +264,11 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         }
     }
     const MERGE: usize = 64;
+    let merge = if std::env::var("AMD_ENGINE_SSE_FIRST_FLUSH").as_deref() == Ok("1") {
+        0
+    } else {
+        MERGE
+    };
     let st = St {
         rx,
         first,
@@ -273,6 +279,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
         head: [Some(String::new()), Some(String::new())],
         id,
         created,
+        merge,
         _guard: guard,
     };
     let events = stream::unfold(st, |mut st| async move {
