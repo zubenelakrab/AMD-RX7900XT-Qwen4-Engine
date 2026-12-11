@@ -73,7 +73,8 @@ fn main() {
     // Prefill 0..first in chunks of 1024
     let mut pos = 0usize;
     while pos < first {
-        let len = (first - pos).min(1024);
+        let max_chunk = if std::env::var("PF_EXACT").is_ok_and(|v| v == "1") { 64 } else { 1024 };
+        let len = (first - pos).min(max_chunk);
         for i in 0..len {
             let emb = model::ple::embedding(&w, &ple_rows[pos + i]);
             ple_buf[i * 2048..(i + 1) * 2048].copy_from_slice(&emb);
@@ -145,7 +146,8 @@ fn main() {
 
             let mut imax_base = 0usize;
             let mut max_q = 0u16;
-            let mut kld = log_sum_exp as f64;
+            let ml_lse = max_logit + log_sum_exp;
+            let mut kld = 0.0f64;
             for i in 0..n_vocab {
                 let q = base_q_at(i);
                 if q > max_q {
@@ -155,8 +157,12 @@ fn main() {
                 let p_log_base = scale * q as f32 + min_lp;
                 if p_log_base > -16.0f32 {
                     let p_base = p_log_base.exp();
-                    kld += (p_base * (p_log_base - logits[i] + max_logit)) as f64;
+                    kld += (p_base * (p_log_base - logits[i] + ml_lse)) as f64;
                 }
+            }
+            if count < 8 || kld > 1.0 {
+                eprintln!("  pos={} tok_in={} tok_tgt={} kld={:.6} imax={} imax_base={} nll={:.3} nll_base={:.3}",
+                    p0 + c, toks[p0 + c], target_tok, kld, imax, imax_base, nll, nll_base);
             }
             sum_kld += kld;
             sum_kld2 += kld * kld;
