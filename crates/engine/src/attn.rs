@@ -277,6 +277,21 @@ pub fn kv_hot(ctx: u32, q8: bool) -> u32 {
 
 /// Score array column stride in blocks: `ctx / 4`, rounded up to a multiple of 32,768 when sliced
 /// (`attn_topk_wide1/2` takes slices of 32,768 blocks; `ctx = 450560` -> 112,640 -> 131,072 = 4 slices).
+/// Picks untiered `hot = ctx` when full Q8_0/F16 KV + prefill scratch fits in free VRAM;
+/// otherwise falls back to [`kv_hot`] tiered ring. Respects explicit `KV_HOT` env override.
+pub fn kv_hot_for_gpu(gpu: &Gpu, ctx: u32, q8: bool, prefill_bytes: u64) -> u32 {
+    if std::env::var_os("KV_HOT").is_some() {
+        return kv_hot(ctx, q8);
+    }
+    let full_kv = 11 * AttnCache::bytes(ctx, q8);
+    let headroom = full_kv + prefill_bytes + (512 << 20);
+    if gpu.budget(gpu::Heap::Device).is_ok_and(|b| b.free() >= headroom) {
+        ctx
+    } else {
+        kv_hot(ctx, q8)
+    }
+}
+
 pub fn score_stride(ctx: u32) -> u32 {
     let b = ctx / 4;
     if b > 32768 { b.next_multiple_of(32768) } else { b }

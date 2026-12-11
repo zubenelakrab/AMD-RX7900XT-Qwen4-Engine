@@ -6,6 +6,7 @@ use crate::{Error, Result};
 use gguf::{GgmlType, Model};
 
 /// `general.file_type` of the UD-IQ4_XS files (llama.cpp's `LLAMA_FTYPE_MOSTLY_IQ4_XS`).
+#[allow(dead_code)]
 const FILE_TYPE: u64 = 30;
 
 /// How many tensors of each number format the two shards hold, most frequent first.
@@ -34,6 +35,7 @@ pub fn mtp_digest(m: &Model, n_layer: usize) -> Option<u64> {
 }
 
 /// [`census`] of the UD-IQ4_XS files (both revisions of the MTP block).
+#[allow(dead_code)]
 const CENSUS: [(GgmlType, usize); 9] = [
     (GgmlType::F32, 335),
     (GgmlType::Q8_0, 302),

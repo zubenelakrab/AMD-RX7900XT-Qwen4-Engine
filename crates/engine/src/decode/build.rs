@@ -28,18 +28,7 @@ impl<'g> Decoder<'g> {
         timed: bool,
         kv_q8: bool,
     ) -> Result<Decoder<'g>> {
-        let hot = if std::env::var_os("KV_HOT").is_some() {
-            crate::attn::kv_hot(ctx, kv_q8)
-        } else {
-            let full_kv = 11 * crate::attn::AttnCache::bytes(ctx, kv_q8);
-            let pf_est = Self::prefill_plan_bytes(ctx);
-            let headroom = full_kv + pf_est + (512 << 20);
-            if gpu.budget(Heap::Device).is_ok_and(|b| b.free() >= headroom) {
-                ctx
-            } else {
-                crate::attn::kv_hot(ctx, kv_q8)
-            }
-        };
+        let hot = crate::attn::kv_hot_for_gpu(gpu, ctx, kv_q8, Self::prefill_plan_bytes(ctx));
         Self::with_tier(gpu, w, ctx, eps, rope_base, timed, kv_q8, hot)
     }
 

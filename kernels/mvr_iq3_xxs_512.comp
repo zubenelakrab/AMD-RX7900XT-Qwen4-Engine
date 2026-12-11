@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Rows-walking routed expert kernel for IQ3_XXS K=512 (LDS LUT + register activations).
+#define IQ_BLK_BYTES 98u
+#define IQ_LUT_OFF IQ3XXS_GRID_OFFSET
+#define IQ_LUT_WORDS 256u
+#include "mvr_iq_512.glsl"
+float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
+    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
+    uint ss = iq_u32(b, 66u + 4u * is);
+    float db = d * (0.5 + float(ss >> 28)) * 0.5;
+    float sm = 0.0;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        uint sign7 = bitfieldExtract(ss, 7 * int(l), 7);
+        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
+        uint qs0 = uint(b.v[2u + 8u * is + 2u * l]);
+        uint qs1 = uint(b.v[2u + 8u * is + 2u * l + 1u]);
+        sm += dot(iq_unpack_signed4(iq_lds[qs0], sign8 & 15u), xr[2u * l])
+            + dot(iq_unpack_signed4(iq_lds[qs1], sign8 >> 4), xr[2u * l + 1u]);
+    }
+    return db * sm;
+}

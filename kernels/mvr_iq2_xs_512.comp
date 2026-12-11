@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Rows-walking routed expert kernel for IQ2_XS K=512 (LDS LUT + register activations).
+#define IQ_BLK_BYTES 74u
+#define IQ_LUT_OFF IQ2XS_GRID_OFFSET
+#define IQ_LUT_WORDS 1024u
+#include "mvr_iq_512.glsl"
+float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
+    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
+    uint scb = uint(b.v[66u + is]);
+    float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
+    float db1 = d * (0.5 + float(scb >> 4)) * 0.25;
+    float sm0 = 0.0, sm1 = 0.0;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        uint q = iq_u16(b, 2u + 2u * (4u * is + l));
+        uint sign7 = q >> 9;
+        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
+        uint gidx = q & 511u;
+        float dd = dot(iq_unpack_signed4(iq_lds[2u * gidx], sign8 & 15u), xr[2u * l])
+                 + dot(iq_unpack_signed4(iq_lds[2u * gidx + 1u], sign8 >> 4), xr[2u * l + 1u]);
+        if (l < 2u) sm0 += dd; else sm1 += dd;
+    }
+    return db0 * sm0 + db1 * sm1;
+}

@@ -276,6 +276,16 @@ impl Shapes {
                 self.mvr_rpg[1],
                 self.mvr_q4b as u32,
             )),
+            (GgmlType::IQ3_S, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq3_s_2048", kernels::MVR_IQ3_S_2048, self.mvr_rpg[0], 0)),
+            (GgmlType::IQ3_S, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq3_s_512", kernels::MVR_IQ3_S_512, self.mvr_rpg[1], 1)),
+            (GgmlType::IQ3_XXS, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq3_xxs_2048", kernels::MVR_IQ3_XXS_2048, self.mvr_rpg[0], 0)),
+            (GgmlType::IQ3_XXS, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq3_xxs_512", kernels::MVR_IQ3_XXS_512, self.mvr_rpg[1], 1)),
+            (GgmlType::IQ2_S, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq2_s_2048", kernels::MVR_IQ2_S_2048, self.mvr_rpg[0], 0)),
+            (GgmlType::IQ2_S, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq2_s_512", kernels::MVR_IQ2_S_512, self.mvr_rpg[1], 1)),
+            (GgmlType::IQ2_XS, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq2_xs_2048", kernels::MVR_IQ2_XS_2048, self.mvr_rpg[0], 0)),
+            (GgmlType::IQ2_XS, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq2_xs_512", kernels::MVR_IQ2_XS_512, self.mvr_rpg[1], 1)),
+            (GgmlType::IQ2_XXS, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq2_xxs_2048", kernels::MVR_IQ2_XXS_2048, self.mvr_rpg[0], 0)),
+            (GgmlType::IQ2_XXS, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq2_xxs_512", kernels::MVR_IQ2_XXS_512, self.mvr_rpg[1], 1)),
             _ => None,
         }
     }

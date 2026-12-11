@@ -146,7 +146,7 @@ fn serve(
         w.cfg.rope_freq_base as f32,
         false,
         opt.kv_q8,
-        engine::attn::kv_hot(opt.ctx, opt.kv_q8),
+        engine::attn::kv_hot_for_gpu(&g, opt.ctx, opt.kv_q8, Decoder::prefill_plan_bytes(opt.ctx)),
         opt.vision.is_some(),
     ) {
         Ok(d) => d,
