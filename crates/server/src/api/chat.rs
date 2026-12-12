@@ -21,7 +21,19 @@ struct ChatSink {
 }
 
 impl Sink for ChatSink {
+    fn started(&mut self, prompt: usize) {
+        let m = &self.app.metrics;
+        m.live_prompt.store(prompt as u64, Ordering::Relaxed);
+        m.live_decoded.store(0, Ordering::Relaxed);
+        m.live_task.fetch_add(1, Ordering::Relaxed);
+        m.live_running.store(1, Ordering::Relaxed);
+    }
+
     fn tokens(&mut self, toks: &[u32]) -> bool {
+        self.app
+            .metrics
+            .live_decoded
+            .fetch_add(toks.len() as u64, Ordering::Relaxed);
         let d = self.text.push(&self.app.bytes(toks));
         if !d.is_empty() && self.tx.send(Msg::Delta(d)).is_err() {
             return false;
@@ -31,6 +43,7 @@ impl Sink for ChatSink {
 
     fn finish(mut self: Box<Self>, result: Result<GenStats, Failure>) {
         let m = &self.app.metrics;
+        m.live_running.store(0, Ordering::Relaxed);
         m.pending.fetch_sub(1, Ordering::Relaxed);
         match result {
             Ok(stats) => {

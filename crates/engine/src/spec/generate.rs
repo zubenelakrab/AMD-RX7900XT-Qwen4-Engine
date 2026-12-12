@@ -61,6 +61,8 @@ pub fn generate_in(
     // the state committed and the MTP cache level with the sequence for the checkpoint below.
     let mut pos = start;
     let mut last_ck = start;
+    LIVE_PREFILL_START.store(start as u64, AtomicOrdering::Relaxed);
+    LIVE_PREFILL_POS.store(start as u64, AtomicOrdering::Relaxed);
     let gather = |pos: usize, n: usize| -> Vec<f32> {
         (pos..pos + n)
             .into_par_iter()
@@ -74,6 +76,7 @@ pub fn generate_in(
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     };
     while pos < np - 1 {
+        LIVE_PREFILL_POS.store(pos as u64, AtomicOrdering::Relaxed);
         if gone() {
             // The decoder stands at pos; the next token is kept too (catch-up when parking).
             plan.keep(sess, prompt, pos, spec, dec.prefill_ready(pos as u32));
@@ -177,6 +180,7 @@ pub fn generate_in(
         && std::env::var("AMD_ENGINE_ADAPT_MTP").as_deref() == Ok("1"))
         .then(depth::DraftHistory::default);
     st.prompt_s = t0.elapsed().as_secs_f64();
+    LIVE_PREFILL_POS.store(np as u64, AtomicOrdering::Relaxed);
 
     // seq = every token with a known id; seq[pos0] = id_last is the next one the trunk decodes
     let mut seq = prompt.to_vec();

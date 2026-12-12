@@ -17,7 +17,14 @@ use crate::sample::N_VOCAB;
 use crate::sample::{Mt19937, SampleParams};
 use gpu::Result;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Instant;
+
+/// Live position of the running prompt feed, for monitors (the server's /metrics): the prompt index the
+/// prefill loop has reached and the index it started from (the part a kept state already held).
+/// Written by [`generate_in`] only; nothing reads them inside the engine.
+pub static LIVE_PREFILL_POS: AtomicU64 = AtomicU64::new(0);
+pub static LIVE_PREFILL_START: AtomicU64 = AtomicU64::new(0);
 
 mod chunks;
 use chunks::{CHUNK_MIN, Chunks};

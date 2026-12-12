@@ -117,6 +117,8 @@ pub enum Failure {
 
 /// Receives one generation. Runs on the worker thread.
 pub trait Sink: Send {
+    /// The worker takes up this request now (after any wait in the queue); `prompt` tokens.
+    fn started(&mut self, _prompt: usize) {}
     /// The produced tokens as they are taken; `false` ends the generation.
     fn tokens(&mut self, toks: &[u32]) -> bool;
     fn finish(self: Box<Self>, result: Result<GenStats, Failure>);

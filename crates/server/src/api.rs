@@ -63,6 +63,12 @@ pub struct Metrics {
     pub predicted_us: AtomicU64,
     pub drafted: AtomicU64,
     pub accepted: AtomicU64,
+    /// The request the worker runs now (for monitors): 1 while it runs, its prompt length, the tokens
+    /// it produced so far, and a counter of started requests.
+    pub live_running: AtomicU64,
+    pub live_prompt: AtomicU64,
+    pub live_decoded: AtomicU64,
+    pub live_task: AtomicU64,
 }
 
 pub struct App {

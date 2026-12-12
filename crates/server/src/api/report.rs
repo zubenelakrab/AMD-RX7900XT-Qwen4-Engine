@@ -138,7 +138,7 @@ pub(super) fn call_parts_json(id: &str, n: &mut usize, parts: Vec<CallPart>) -> 
 pub(super) async fn metrics(State(app): State<Arc<App>>) -> String {
     let m = &app.metrics;
     let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    let rows: [(&str, &str, &str, f64); 11] = [
+    let rows: [(&str, &str, &str, f64); 17] = [
         (
             "requests_total",
             "counter",
@@ -198,6 +198,42 @@ pub(super) async fn metrics(State(app): State<Arc<App>>) -> String {
             "counter",
             "MTP drafts the trunk confirmed.",
             g(&m.accepted) as f64,
+        ),
+        (
+            "live_running",
+            "gauge",
+            "1 while the worker runs a request.",
+            g(&m.live_running) as f64,
+        ),
+        (
+            "live_task",
+            "counter",
+            "Requests the worker has started.",
+            g(&m.live_task) as f64,
+        ),
+        (
+            "live_prompt_tokens",
+            "gauge",
+            "Prompt tokens of the running (or last) request.",
+            g(&m.live_prompt) as f64,
+        ),
+        (
+            "live_prefill_start",
+            "gauge",
+            "Prompt index the running prefill started from (kept state before it).",
+            engine::spec::LIVE_PREFILL_START.load(Ordering::Relaxed) as f64,
+        ),
+        (
+            "live_prefill_pos",
+            "gauge",
+            "Prompt index the running prefill has reached.",
+            engine::spec::LIVE_PREFILL_POS.load(Ordering::Relaxed) as f64,
+        ),
+        (
+            "live_decoded",
+            "gauge",
+            "Tokens the running (or last) request has produced.",
+            g(&m.live_decoded) as f64,
         ),
         (
             "model_loaded",
