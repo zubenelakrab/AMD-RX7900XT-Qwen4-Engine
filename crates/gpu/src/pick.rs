@@ -110,6 +110,27 @@ pub fn devices() -> Result<Vec<DeviceInfo>> {
     }
 }
 
+/// Returns true if the Vulkan device selected by `--device` / `AMD_ENGINE_DEVICE` (or the default
+/// RDNA3 device with the most VRAM) is an 84-CU Radeon RX 7900 XT (not XTX / GRE).
+pub fn selected_is_rx7900xt() -> bool {
+    let Ok(infos) = devices() else {
+        return false;
+    };
+    let idx = match selector() {
+        Some(s) => find(&infos, &s),
+        None => infos
+            .iter()
+            .filter(|d| d.rdna3)
+            .max_by_key(|d| d.vram)
+            .map(|d| d.index),
+    };
+    idx.is_some_and(|i| is_rx7900xt_info(&infos[i]))
+}
+
+fn is_rx7900xt_info(d: &DeviceInfo) -> bool {
+    let n = d.name.to_lowercase();
+    d.rdna3 && n.contains("7900 xt") && !n.contains("xtx")
+}
 /// The index of the device `selector` names among `all`: a number is the index, anything else a
 /// part of the name (case ignored).
 fn find(all: &[DeviceInfo], selector: &str) -> Option<usize> {
@@ -189,13 +210,17 @@ mod tests {
         let all = [
             d(0, "AMD Radeon RX 7900 XTX (RADV NAVI31)", true),
             d(1, "llvmpipe (LLVM 20.1, 256 bits)", false),
+            d(2, "AMD Radeon RX 7900 XT (RADV NAVI31)", true),
         ];
         assert_eq!(find(&all, "1"), Some(1));
-        assert_eq!(find(&all, "2"), None);
+        assert_eq!(find(&all, "3"), None);
         assert_eq!(find(&all, "navi31"), Some(0));
         assert_eq!(find(&all, "LLVMpipe"), Some(1));
         assert_eq!(find(&all, "arc"), None);
         assert!(found(&all).contains("1: llvmpipe"));
         assert!(found(&all).contains("not RDNA3"));
+        assert!(!is_rx7900xt_info(&all[0]));
+        assert!(!is_rx7900xt_info(&all[1]));
+        assert!(is_rx7900xt_info(&all[2]));
     }
 }

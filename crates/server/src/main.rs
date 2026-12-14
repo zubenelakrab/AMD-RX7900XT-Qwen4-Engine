@@ -38,6 +38,54 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+fn apply_rx7900xt_preset() {
+    const DEFAULTS: [(&str, &str); 36] = [
+        ("AMD_ENGINE_MVR_IQ_FAST", "1"),
+        ("AMD_ENGINE_MVR_IQ_FUSED_GU", "1"),
+        ("AMD_ENGINE_MVR_IQ_DEDUP", "1"),
+        ("AMD_ENGINE_MVR_IQ_OVERLAP_GU", "2"),
+        ("MVR_IQ_RPG_2048", "16"),
+        ("MVR_IQ_RPG_512", "96"),
+        ("AMD_ENGINE_MVR_Q4K_GU", "1"),
+        ("AMD_ENGINE_HC_UP_Q8_FAST", "1"),
+        ("HC_UP_PASSES", "2"),
+        ("AMD_ENGINE_HC_DOWN_FAST", "1"),
+        ("HC_DOWN_RPG", "4"),
+        ("AMD_ENGINE_MVD_Q6_K", "1"),
+        ("MVD6_RPG", "64"),
+        ("MVD6_RPG_1", "16"),
+        ("AMD_ENGINE_MVD_Q4_K", "1"),
+        ("AMD_ENGINE_MVD_IQ4_XS", "1"),
+        ("AMD_ENGINE_MVD_Q5_K_4096", "1"),
+        ("MVD_RPG", "76"),
+        ("MVD_D2048_RPG", "76"),
+        ("MVD_D2048_8K_RPG", "52"),
+        ("MVD_D4096_RPG", "14"),
+        ("AMD_ENGINE_MVD_BF16", "1"),
+        ("AMD_ENGINE_MVD_Q8_GU", "1"),
+        ("MVD_Q8_GU_RPG", "8"),
+        ("AMD_ENGINE_MVD_Q8_512", "1"),
+        ("AMD_ENGINE_GDN_FAST", "1"),
+        ("AMD_ENGINE_MTP_EH_COLS", "1"),
+        ("AMD_ENGINE_MOE_ROUTE_FAST", "1"),
+        ("AMD_ENGINE_MOE_ROUTE_SG", "1"),
+        ("AMD_ENGINE_MOE_COMBINE_FAST", "1"),
+        ("AMD_ENGINE_DENSE_VLPR", "1"),
+        ("AMD_ENGINE_MV_DECODE_ONCE", "1"),
+        ("ATTN_SPARSE_AHEAD", "4"),
+        ("AMD_ENGINE_ADAPT_MTP", "1"),
+        ("AMD_ENGINE_PLE_POPULATE", "1"),
+        ("PF_MAX_TOK", "2048"),
+    ];
+    for (k, v) in DEFAULTS {
+        if std::env::var_os(k).is_none() {
+            // SAFETY: invoked at process startup before spawning any worker or async runtime thread.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+    eprintln!("amd-engine: RX 7900 XT (84-CU Navi 31) kernel preset active");
+}
+
 fn die(msg: String) -> ! {
     eprintln!("amd-engine-server: {msg}");
     std::process::exit(2)
@@ -54,7 +102,6 @@ fn main() {
         }
         args::Early::Serve => {}
     }
-    args::check_prefill_chunk().unwrap_or_else(|e| die(e));
     let arg = |k: &str| {
         a.iter().position(|x| x == k).map(|i| {
             a.get(i + 1)
@@ -63,10 +110,25 @@ fn main() {
         })
     };
     let parsed = |k: &str, d: &str| arg(k).unwrap_or_else(|| d.to_string());
-    let mut opt = Options::serving();
     if let Some(d) = arg("--device") {
         gpu::select_device(&d);
     }
+    let rx7900xt = if a.iter().any(|x| x == "--no-rx7900xt") {
+        false
+    } else if a.iter().any(|x| x == "--rx7900xt") {
+        true
+    } else {
+        match std::env::var("AMD_ENGINE_RX7900XT").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => gpu::selected_is_rx7900xt(),
+        }
+    };
+    if rx7900xt {
+        apply_rx7900xt_preset();
+    }
+    args::check_prefill_chunk().unwrap_or_else(|e| die(e));
+    let mut opt = Options::serving();
     opt.ctx = match parsed("--ctx", "131072").parse::<u32>() {
         Ok(c) if (16384..=524288).contains(&c) && c.is_multiple_of(4096) => c,
         _ => die(format!("--ctx {}: multiple of 4096 in 16384..=524288", parsed("--ctx", "131072"))),
@@ -303,7 +365,15 @@ fn main() {
     let (eog, special) = (app.eog.clone(), app.tok.special_ids());
     let worker = std::thread::Builder::new()
         .name("engine".into())
-        .spawn(move || engine_worker::run(rx, w, eog, special, opt, loaded))
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine_worker::run(rx, w, eog, special, opt, loaded)
+            }));
+            if r.is_err() {
+                eprintln!("amd-engine-server: engine thread panicked; exiting so supervisor can respawn");
+                std::process::exit(1);
+            }
+        })
         .unwrap();
 
     let rt = tokio::runtime::Builder::new_multi_thread()

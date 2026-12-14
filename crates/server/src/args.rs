@@ -2,10 +2,10 @@
 //! is one the server knows. The values themselves are read in `main`.
 
 pub const USAGE: &str = "\
-amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an OpenAI-compatible endpoint
+amd-engine-server: Qwen4-35B-A3B Vulkan compute engine (Radeon RX 7900 XT / XTX, Navi 31 RADV)
 
   amd-engine-server [--model FILE] [--host 127.0.0.1] [--port 8090] [--ctx 131072]
-      [--device INDEX|NAME] [--list-devices]
+      [--device INDEX|NAME] [--list-devices] [--rx7900xt | --no-rx7900xt]
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
       [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
       [--suffix auto|hybrid[:K]|K | --no-suffix] [--shortlist 40960] [--draft-vocab stock|q4x-pl|FILE] [--prefix-cache-mb 0] [--prefill f16|dense|split]
@@ -17,12 +17,13 @@ Model and endpoint
                        ~/.local/share/amd-engine/ or ~/Downloads/
   --host ADDR          address to listen on (127.0.0.1)
   --port N             port to listen on (8090)
-  --ctx N              context in tokens: 65536, 131072 or 262144 (131072); 16384 and 32768
-                       leave more VRAM to the desktop and have not been measured yet
+  --ctx N              context in tokens: multiple of 4096 in 16384..=524288 (131072)
   --device INDEX|NAME  the card to open, by its index in --list-devices or a part of its name.
                        Default: the RDNA3 Radeon card with the most VRAM. Any other card is
                        opened as asked and is unverified
   --list-devices       print the cards the Vulkan loader offers, and exit
+  --rx7900xt           force the 84-CU Radeon RX 7900 XT tuned kernel preset (auto-enabled on RX 7900 XT)
+  --no-rx7900xt        disable auto-enabling the RX 7900 XT kernel preset
   --mmproj FILE        vision projector: accept images in requests
   --image-min-tokens N, --image-max-tokens N
                        tokens per image, 8 to 4096 (1024 both)
@@ -48,6 +49,7 @@ Generation (the defaults are the measured configuration)
 Environment
   AMD_ENGINE_MODEL     path of the model's first shard (see --model)
   AMD_ENGINE_DEVICE    the card to open (see --device)
+  AMD_ENGINE_RX7900XT  1 = force RX 7900 XT 84-CU preset, 0 = disable auto-detection (unset = auto)
   AMD_ENGINE_DRAFT_VOCAB  draft shortlist source (see --draft-vocab; unset = stock)
   AMD_ENGINE_SUFFIX    default when --suffix and --no-suffix are absent (auto)
   AMD_ENGINE_ADAPT_MTP 1 = shorten gated MTP3 on low first-draft acceptance (default off)
@@ -82,11 +84,13 @@ const VALUES: [&str; 20] = [
     "--device",
 ];
 /// Options without one.
-const FLAGS: [&str; 4] = [
+const FLAGS: [&str; 6] = [
     "--no-margins",
     "--no-suffix",
     "--no-call-margins",
     "--list-devices",
+    "--rx7900xt",
+    "--no-rx7900xt",
 ];
 
 /// What the command line asks for before the server starts.

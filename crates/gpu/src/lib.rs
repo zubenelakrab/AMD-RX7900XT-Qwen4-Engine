@@ -24,7 +24,7 @@ pub mod kernels {
 mod memory;
 mod pick;
 pub use memory::*;
-pub use pick::{DeviceInfo, devices, select_device};
+pub use pick::{DeviceInfo, devices, select_device, selected_is_rx7900xt};
 mod exec;
 mod staging;
 pub use staging::*;
