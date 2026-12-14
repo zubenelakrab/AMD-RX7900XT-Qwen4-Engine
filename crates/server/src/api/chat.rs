@@ -100,7 +100,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
     let (req, prep) = {
         let app = app.clone();
         tokio::task::spawn_blocking(move || {
-            let p = prepare(&app, &req);
+            let p = prepare_fitting(&app, &req);
             (req, p)
         })
         .await

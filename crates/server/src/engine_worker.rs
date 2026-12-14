@@ -403,6 +403,17 @@ fn serve(
                 }));
                 load_s = 0.0;
             }
+            Err(e @ gpu::Error::Shader(_)) => {
+                // Transient numerical failure (e.g. NaN logits): reset decoder & session cleanly
+                // and fail only this request instead of bricking the server.
+                eprintln!("engine: recovering from {e}");
+                sess.clear();
+                let f = Failure::Internal(e.to_string());
+                sink.finish(Err(f.clone()));
+                if let Err(re) = dec.reset() {
+                    result = Err(Failure::Internal(re.to_string()));
+                }
+            }
             Err(e) => {
                 // the decoder's state is unknown: unload, and `run` refuses what follows
                 let f = Failure::Internal(e.to_string());

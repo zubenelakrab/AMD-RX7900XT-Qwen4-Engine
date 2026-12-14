@@ -154,7 +154,7 @@ impl App {
             if self.eog.contains(&t) {
                 break;
             }
-            if !self.hidden[t as usize] {
+            if !self.hidden.get(t as usize).copied().unwrap_or(true) {
                 b.extend(self.tok.token_bytes(t));
             }
         }

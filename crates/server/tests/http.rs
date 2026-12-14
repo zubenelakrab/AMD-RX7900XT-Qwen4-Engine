@@ -1551,11 +1551,8 @@ async fn rejected_request_keeps_the_span_cache() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let (h1, m1) = r.app.prompt_span_counts().unwrap();
     assert!(h1 == 0 && m1 >= 12, "cold: {h1} hits, {m1} misses");
-    // another conversation, too long for the context: rejected before it reaches the engine
-    let big: Vec<Value> = (100..240)
-        .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": turn(i)}))
-        .chain([json!({"role": "user", "content": "go on"})])
-        .collect();
+    // another conversation, a single turn too long to fit even after history trimming
+    let big = vec![json!({"role": "user", "content": format!("Turn huge: {}", "word ".repeat(20_000))})];
     let (s, v) = chat(&r, json!({"messages": big})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"]["type"], "exceed_context_size_error");
@@ -1579,4 +1576,21 @@ async fn rejected_request_keeps_the_span_cache() {
     let (_, m5) = r.app.prompt_span_counts().unwrap();
     assert!(m5 - m4 >= 12, "the cache follows the last accepted request");
     assert_eq!(r.script.lock().unwrap().prompts.len(), 4);
+}
+
+/// A long chat that overflows the window is accepted after dropping the oldest turns.
+#[tokio::test]
+async fn overlong_history_is_truncated_to_fit_context() {
+    let Some(r) = rig(256, "ok") else {
+        return eprintln!("model absent, skipped");
+    };
+    let turn = |i: usize| format!("Turn {i}: {}", "the quick brown fox jumps. ".repeat(8));
+    let convo: Vec<Value> = (0..40)
+        .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": turn(i)}))
+        .chain([json!({"role": "user", "content": "what was the last thing I said?"})])
+        .collect();
+    let (s, v) = chat(&r, json!({"messages": convo, "max_tokens": 16})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let n = r.script.lock().unwrap().prompts.last().unwrap().len();
+    assert!(n < 256, "truncated prompt still filled the window: {n}");
 }

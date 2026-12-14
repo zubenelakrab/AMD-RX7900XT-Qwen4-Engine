@@ -960,7 +960,7 @@ fn mv_virtual_lanes() {
     let mut mv = engine::matvec::MatVec::new(&g).unwrap();
     // the own forms: no narrow shapes at any column count (the default has some from 4 columns on)
     let own = Shapes {
-        narrow: [None; 4],
+        narrow: [None; 8],
         ..mv.shapes
     };
     let mut ar = g.arena(Heap::Bar, 8 << 20).unwrap();
@@ -1039,7 +1039,7 @@ fn mv_virtual_lanes() {
         }
         let want = read(y1, 4 * 8192);
         for nr in narrows {
-            let mut narrow = [None; 4];
+            let mut narrow = [None; 8];
             narrow[0] = Some(*nr);
             mv.shapes = Shapes {
                 narrow,
@@ -1085,7 +1085,7 @@ fn mv_virtual_lanes() {
             let (k, rows) = (ts[0].dims[0], ts[0].dims[1] as u32);
             let forms: Vec<(String, Shapes)> = std::iter::once(("own".to_string(), own))
                 .chain(narrows.iter().map(|nr| {
-                    let mut narrow = [None; 4];
+                    let mut narrow = [None; 8];
                     narrow[0] = Some(*nr);
                     (
                         format!("{}x{}", nr.lpr, nr.wg),

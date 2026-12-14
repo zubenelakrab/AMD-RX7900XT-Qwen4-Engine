@@ -248,6 +248,16 @@ pub fn generate_in(
                 }
                 lap(&mut t);
             }
+            if o.token >= crate::sample::N_VOCAB {
+                eprintln!(
+                    "engine: invalid sampled token {} at pos {pos0} (NaN logits); aborting request cleanly",
+                    o.token
+                );
+                return Err(gpu::Error::Shader(format!(
+                    "NaN logits at pos {pos0} (token={})",
+                    o.token
+                )));
+            }
             seq.push(o.token);
             dec.shortlist_add(o.token);
             eog = cfg.eog.contains(&o.token);
@@ -326,6 +336,11 @@ pub fn generate_in(
         };
         let margins = &mg[..n_margins];
         drafts.truncate(depth);
+        if let Some(bad) = drafts.iter().position(|&tk| tk >= crate::sample::N_VOCAB) {
+            eprintln!("engine: dropping invalid draft token {} at pos {pos0}", drafts[bad]);
+            drafts.truncate(bad);
+        }
+        let depth = drafts.len();
         if let Some(f) = cfg.tamper.as_mut() {
             f(st.rounds, &mut drafts);
             assert_eq!(drafts.len(), depth);
@@ -367,6 +382,14 @@ pub fn generate_in(
             lap(&mut t);
         }
         let samples: Vec<u32> = outs.iter().map(|o| o.token).collect();
+        if let Some(&bad) = samples.iter().find(|&&tk| tk >= crate::sample::N_VOCAB) {
+            eprintln!(
+                "engine: invalid window sample {bad} at pos {pos0} (NaN logits); aborting request cleanly"
+            );
+            return Err(gpu::Error::Shader(format!(
+                "NaN logits at pos {pos0} (token={bad})"
+            )));
+        }
         let v = verdict(&drafts, &samples, cfg.eog);
         for n in &mut st.drafted_at[..v.taken.len().min(depth)] {
             *n += 1;

@@ -42,6 +42,97 @@ pub fn prepare(app: &App, req: &Value) -> Result<Prepared, ApiError> {
     Ok(p)
 }
 
+/// Like [`prepare`], but drops the oldest non-system turns until the prompt fits in `app.ctx`
+/// with room for a reply. A single message that is itself larger than the window still errors.
+pub fn prepare_fitting(app: &App, req: &Value) -> Result<Prepared, ApiError> {
+    let mut p = prepare(app, req)?;
+    let reserve = generation_reserve(req, app.ctx);
+    let budget = app.ctx.saturating_sub(reserve).max(1);
+    if p.ids.len() <= budget {
+        return Ok(p);
+    }
+    let original = p.ids.len();
+    let mut req = req.clone();
+    loop {
+        let Some(msgs) = req.get_mut("messages").and_then(Value::as_array_mut) else {
+            break;
+        };
+        if !drop_oldest_turn(msgs) {
+            break;
+        }
+        drop(p);
+        p = prepare(app, &req)?;
+        if p.ids.len() <= budget {
+            eprintln!(
+                "amd-engine: truncated chat {original} → {} tokens (ctx {}, reserve {reserve})",
+                p.ids.len(),
+                app.ctx
+            );
+            return Ok(p);
+        }
+    }
+    if p.ids.len() >= app.ctx {
+        return Err(exceed_ctx(original.max(p.ids.len()), app.ctx));
+    }
+    if p.ids.len() < original {
+        eprintln!(
+            "amd-engine: truncated chat {original} → {} tokens (ctx {}, reserve {reserve})",
+            p.ids.len(),
+            app.ctx
+        );
+    }
+    Ok(p)
+}
+
+fn exceed_ctx(np: usize, ctx: usize) -> ApiError {
+    ApiError {
+        status: StatusCode::BAD_REQUEST,
+        kind: "exceed_context_size_error",
+        msg: format!("the request ({np} tokens) exceeds the available context size ({ctx} tokens)"),
+    }
+}
+
+/// Tokens to keep free for the completion: the request's max, else 2048, capped so a 128K
+/// window is not eaten by a huge `max_tokens` from the client.
+fn generation_reserve(req: &Value, ctx: usize) -> usize {
+    let asked = ["max_completion_tokens", "max_tokens", "n_predict"]
+        .iter()
+        .find_map(|k| {
+            req.get(*k)
+                .and_then(Value::as_f64)
+                .filter(|n| *n > 0.0)
+                .map(|n| n as usize)
+        });
+    asked.unwrap_or(2048).min(8192).min(ctx.saturating_sub(1)).max(1)
+}
+
+/// Remove the oldest non-system turn. Never touches the last message (the current query).
+/// Drops a user+assistant pair together when that assistant is not the last message.
+fn drop_oldest_turn(msgs: &mut Vec<Value>) -> bool {
+    let n = msgs.len();
+    if n < 2 {
+        return false;
+    }
+    let Some(i) = msgs
+        .iter()
+        .take(n - 1)
+        .position(|m| m.get("role").and_then(Value::as_str) != Some("system"))
+    else {
+        return false;
+    };
+    let role = msgs[i].get("role").and_then(Value::as_str);
+    let next = msgs
+        .get(i + 1)
+        .and_then(|m| m.get("role").and_then(Value::as_str));
+    if role == Some("user") && next == Some("assistant") && i + 1 < n - 1 {
+        msgs.remove(i + 1);
+        msgs.remove(i);
+    } else {
+        msgs.remove(i);
+    }
+    true
+}
+
 pub(super) fn render_prompt(app: &App, req: &Value) -> Result<String, ApiError> {
     Ok(prepare_with(app, req, |_| Vec::new())?.prompt)
 }
@@ -327,14 +418,7 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
     }
     let np = p.ids.len();
     if np >= app.ctx {
-        return Err(ApiError {
-            status: StatusCode::BAD_REQUEST,
-            kind: "exceed_context_size_error",
-            msg: format!(
-                "the request ({np} tokens) exceeds the available context size ({} tokens)",
-                app.ctx
-            ),
-        });
+        return Err(exceed_ctx(np, app.ctx));
     }
     let room = app.ctx - np;
     let mut max_tokens = room;
@@ -455,6 +539,7 @@ pub fn system_tools_prefix_len(prompt: &str, tok: &tokenizer::Tokenizer, ids: &[
 #[cfg(test)]
 mod prefix_pin_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn detects_single_and_double_system_tools_blocks() {
@@ -475,5 +560,32 @@ mod prefix_pin_tests {
         assert_eq!(system_tools_prefix_byte_end("<|im_start|>user\nHi<|im_end|>\n"), 0);
         // System-only prompt (nothing follows)
         assert_eq!(system_tools_prefix_byte_end("<|im_start|>system\nOnly sys<|im_end|>\n"), 0);
+    }
+
+    fn roles(msgs: &[Value]) -> Vec<&str> {
+        msgs.iter()
+            .map(|m| m.get("role").and_then(Value::as_str).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn drop_oldest_keeps_system_and_last_user() {
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "u1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "u2"}),
+        ];
+        assert!(drop_oldest_turn(&mut msgs));
+        assert_eq!(roles(&msgs), ["system", "user"]);
+        assert_eq!(msgs[1]["content"], "u2");
+        assert!(!drop_oldest_turn(&mut msgs));
+    }
+
+    #[test]
+    fn drop_oldest_leaves_a_single_user_alone() {
+        let mut msgs = vec![json!({"role": "user", "content": "only"})];
+        assert!(!drop_oldest_turn(&mut msgs));
+        assert_eq!(roles(&msgs), ["user"]);
     }
 }
