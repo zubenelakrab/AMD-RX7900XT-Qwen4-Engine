@@ -81,6 +81,9 @@ impl<'g> Decoder<'g> {
                 logits: s.logits,
                 ids: s.ids,
                 wts: s.wts,
+                w_sg: 0,
+                x: 0,
+                sgate: 0,
             },
         );
         let swiglu = |r: &mut Recorder<'g>, g: u64, u: u64, h: u64, cnt: u32| {

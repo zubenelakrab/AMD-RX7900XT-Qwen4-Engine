@@ -1,0 +1,104 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Rows-walking IQ4_XS mat-vec for K = 2048 (LPR = 64: 4 streams, 2 waves/row) and K = 4096
+// (LPR = 128: 2 streams, 4 waves/row), gated by AMD_ENGINE_MVD_IQ4_XS=1.
+// Keeps KV[16] codebook in LDS and each lane's 32 activations in registers across all RPG rows;
+// 2 wide vector loads (1x uvec2 header + 1x uvec4 qs) per 32-weight sub-block.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+#define ITER_MAX 32u
+layout(constant_id = 0) const uint NCOL = 1u;
+layout(constant_id = 1) const uint LPR = 64u;
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer U32V2A8 { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer U32V4A8 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t w;
+    uint64_t x;
+    uint64_t y;
+    uint row_bytes;
+    uint units;
+    uint rows;
+    uint x_div;
+    uint64_t ids;
+    uint64_t w_stride;
+    uint x_stride;
+    uint y_stride;
+    uint x_col;
+    uint y_col;
+    uint64_t lut;
+} p;
+const float KV[16] = float[16](-127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89., 113.);
+shared float lut1[16];
+shared float pw[NCOL * ITER_MAX * 8];
+
+void main() {
+    const uint STREAMS = 256u / LPR;
+    const uint WPR = LPR / 32u;
+    uint t = gl_LocalInvocationIndex;
+    if (t < 16u) lut1[t] = KV[t];
+
+    uint sbk = t & (LPR - 1u);
+    uint stream = t / LPR;
+    uint wave = t >> 5;
+
+    vec4 xr[NCOL][8];
+    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+        XV4 xb = XV4(p.x + uint64_t(4u * c * p.x_col));
+        [[unroll]] for (uint g = 0u; g < 8u; g++) xr[c][g] = xb.v[8u * sbk + g];
+    }
+    barrier();
+
+    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
+    uint iters = (rpg + STREAMS - 1u) / STREAMS;
+    uint sb = sbk >> 3, ib = sbk & 7u;
+    uint64_t wa = p.w + uint64_t(136u * sb);
+    uint qoff = 8u + 16u * ib;
+    uint sl_sh = 8u * (ib >> 1) + 4u * (ib & 1u);
+    uint sh_sh = 16u + 2u * ib;
+
+    for (uint i = 0u; i < iters; i++) {
+        uint row = r0 + stream + STREAMS * i;
+        precise float a[NCOL];
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
+        if (row < rend) {
+            uint64_t ra = wa + uint64_t(row) * uint64_t(p.row_bytes);
+            uvec2 hdr = U32V2A8(ra).v[0];
+            uvec4 qv = U32V4A8(ra + uint64_t(qoff)).v[0];
+            uint ls = ((hdr.y >> sl_sh) & 15u) | (((hdr.x >> sh_sh) & 3u) << 4);
+            float dl = unpackHalf2x16(hdr.x).x * float(int(ls) - 32);
+            uint qw[4] = uint[4](qv.x, qv.y, qv.z, qv.w);
+            precise float s[NCOL];
+            [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = 0.0;
+            [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                uint q = qw[g];
+                vec4 lo = vec4(lut1[q & 15u], lut1[(q >> 8) & 15u], lut1[(q >> 16) & 15u], lut1[(q >> 24) & 15u]);
+                vec4 hi = vec4(lut1[(q >> 4) & 15u], lut1[(q >> 12) & 15u], lut1[(q >> 20) & 15u], lut1[q >> 28]);
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                    s[c] += dot(lo, xr[c][g]) + dot(hi, xr[c][4u + g]);
+                }
+            }
+            [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = dl * s[c];
+        }
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+            float v = a[c];
+            for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+            if ((t & 31u) == 0u) pw[(c * ITER_MAX + i) * 8u + wave] = v;
+        }
+    }
+    barrier();
+    uint row = r0 + t;
+    if (row < rend) {
+        uint off = (t / STREAMS) * 8u + WPR * (t % STREAMS);
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+            uint o = c * ITER_MAX * 8u + off;
+            float sum = pw[o] + pw[o + 1u];
+            if (WPR == 4u) sum += (pw[o + 2u] + pw[o + 3u]);
+            F32Buf(p.y).v[c * p.y_col + row] = sum;
+        }
+    }
+}

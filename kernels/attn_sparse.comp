@@ -32,6 +32,8 @@ layout(constant_id = 2) const uint SLOTS = 0;
 // so that no load stands under a branch). The same sums in the same order.
 layout(constant_id = 3) const uint AHEAD = 0;
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32V2 { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32V4 { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer QV4 { vec4 v[]; };
 layout(push_constant, scalar) uniform P {
     U32Buf step;   // u32[0] = position of column 0
@@ -103,14 +105,19 @@ void main() {
         float s[8];
         [[unroll]] for (uint hh = 0u; hh < 8u; hh++) s[hh] = 0.0;
         if (KVQ8 != 0u) {
-            W32 kw = W32(cell_at(p.kc, p.kh, p.sk, cc, j, 272ul));
+            W32V4 kw4 = W32V4(cell_at(p.kc, p.kh, p.sk, cc, j, 272ul));
+            uvec4 dd4 = kw4.v[0];
+            uint ddw[4] = uint[4](dd4.x, dd4.y, dd4.z, dd4.w);
             for (uint b = 0u; b < 8u; b++) {
-                vec2 dd = unpackHalf2x16(kw.v[b >> 1]);
+                vec2 dd = unpackHalf2x16(ddw[b >> 1]);
                 float d = (b & 1u) == 0u ? dd.x : dd.y;
+                uvec4 qa = kw4.v[1u + 2u * b];
+                uvec4 qb = kw4.v[2u + 2u * b];
+                uint qd[8] = uint[8](qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w);
                 float t[8];
                 [[unroll]] for (uint hh = 0u; hh < 8u; hh++) t[hh] = 0.0;
                 [[unroll]] for (uint g = 0u; g < 8u; g++) {
-                    int a = int(kw.v[4u + 8u * b + g]);
+                    int a = int(qd[g]);
                     vec4 x = vec4(bitfieldExtract(a, 0, 8), bitfieldExtract(a, 8, 8),
                                   bitfieldExtract(a, 16, 8), bitfieldExtract(a, 24, 8));
                     [[unroll]] for (uint hh = 0u; hh < 8u; hh++)
@@ -163,10 +170,11 @@ void main() {
             int va[4], vb[4];
             [[unroll]] for (uint u = 0u; u < 4u; u++) {
                 if (u < AHEAD) {
-                    W32 vw = W32(cell_at(p.vc, p.vh, p.sv, cells[min(i0 + u, n_here - 1u)], j, 272ul));
-                    dw[u] = vw.v[l >> 3];
-                    va[u] = int(vw.v[4u + 2u * l]);
-                    vb[u] = int(vw.v[5u + 2u * l]);
+                    uint64_t vaddr = cell_at(p.vc, p.vh, p.sv, cells[min(i0 + u, n_here - 1u)], j, 272ul);
+                    dw[u] = W32(vaddr).v[l >> 3];
+                    uvec2 vab = W32V2(vaddr + 16ul).v[l];
+                    va[u] = int(vab.x);
+                    vb[u] = int(vab.y);
                 }
             }
             [[unroll]] for (uint u = 0u; u < 4u; u++) {

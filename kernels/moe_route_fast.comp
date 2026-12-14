@@ -1,0 +1,109 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Fast 1-barrier MoE routing (AMD_ENGINE_MOE_ROUTE_FAST=1):
+// Wave32 per-wave top-8 extraction + online-rescaled softmax in 1 single workgroup barrier
+// (down from 37 barriers in moe_route.comp). Same grid [cols, 1, 1], local_size_x = 256, wave32.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer V4Buf4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf logits; // f32[256]
+    U32Buf ids;    // u32[8] selected experts, best first
+    F32Buf wts;    // f32[8] normalised weights
+    uint64_t w_sg; // optional f32[2048] sh_gate_inp weight, or 0
+    uint64_t x;    // optional f32[cols][2048] input activation
+    uint64_t sgate;// optional f32[cols] shared-expert gate logit output
+} p;
+shared float s_max[8];
+shared float s_sum[8];
+shared float s_top_val[64];
+shared uint  s_top_id[64];
+shared float s_sg[8];
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    uint c = gl_WorkGroupID.x;
+    uint wave = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    float l = p.logits.v[256u * c + i];
+    float wmax = subgroupMax(l);
+    float wsum = subgroupAdd(exp(l - wmax));
+    if (lane == 0u) {
+        s_max[wave] = wmax;
+        s_sum[wave] = wsum;
+    }
+
+    // Per-wave top-8 extraction (zero barriers: pure Wave32 subgroup ops)
+    bool taken = false;
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        float v = taken ? (-1.0 / 0.0) : l;
+        float m = subgroupMax(v);
+        uint who = subgroupMin((v == m && !taken) ? i : 0xffffffffu);
+        if (i == who) {
+            taken = true;
+            s_top_val[wave * 8u + k] = l;
+            s_top_id[wave * 8u + k] = i;
+        }
+    }
+
+    // Optional fused sh_gate_inp (1 x 2048 f32 dot product, piggybacking on the same barrier!)
+    if (p.w_sg != 0ul) {
+        V4Buf4 wsg4 = V4Buf4(p.w_sg);
+        V4Buf4 x4   = V4Buf4(p.x);
+        vec4 w0 = wsg4.v[2u * i],           w1 = wsg4.v[2u * i + 1u];
+        vec4 x0 = x4.v[512u * c + 2u * i],  x1 = x4.v[512u * c + 2u * i + 1u];
+        float wsg = subgroupAdd(dot(w0, x0) + dot(w1, x1));
+        if (lane == 0u) s_sg[wave] = wsg;
+    }
+
+    // Single workgroup barrier for the entire routing kernel
+    barrier();
+
+    if (wave == 0u) {
+        if (lane == 0u && p.w_sg != 0ul) {
+            F32Buf(p.sgate).v[c] =
+                ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) +
+                ((s_sg[4] + s_sg[5]) + (s_sg[6] + s_sg[7]));
+        }
+        float mx = max(max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3])),
+                       max(max(s_max[4], s_max[5]), max(s_max[6], s_max[7])));
+        float s = 0.0;
+        [[unroll]] for (uint w = 0u; w < 8u; w++) {
+            s += (s_max[w] > -1e30) ? (s_sum[w] * exp(s_max[w] - mx)) : 0.0;
+        }
+
+        // Merge 64 per-wave candidates (waves 0..3 in slot 0, waves 4..7 in slot 1 => d0 < d1 always)
+        float v0 = s_top_val[lane];
+        uint  d0 = s_top_id[lane];
+        float v1 = s_top_val[lane + 32u];
+        uint  d1 = s_top_id[lane + 32u];
+        bool  t0 = false;
+        bool  t1 = false;
+        float sel_l = 0.0;
+        uint  sel_id = 0u;
+
+        [[unroll]] for (uint n = 0u; n < 8u; n++) {
+            bool pick0 = (!t0) && (t1 || v0 > v1 || (v0 == v1 && d0 < d1));
+            bool bt = pick0 ? t0 : t1;
+            float bv = bt ? (-1.0 / 0.0) : (pick0 ? v0 : v1);
+            uint  bd = pick0 ? d0 : d1;
+            float m = subgroupMax(bv);
+            uint who = subgroupMin((bv == m && !bt) ? bd : 0xffffffffu);
+            if (!t0 && d0 == who) t0 = true;
+            else if (!t1 && d1 == who) t1 = true;
+            if (lane == n) {
+                sel_id = who;
+                sel_l = m;
+            }
+        }
+
+        float pr = (lane < 8u) ? (exp(sel_l - mx) / s) : 0.0;
+        float sel_sum = subgroupAdd(pr);
+        if (lane < 8u) {
+            p.ids.v[8u * c + lane] = sel_id;
+            p.wts.v[8u * c + lane] = pr / max(sel_sum, 6.1035156e-5);
+        }
+    }
+}

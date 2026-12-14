@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Vectorized 84-CU MoE combine (AMD_ENGINE_MOE_COMBINE_FAST=1):
+// 128-bit vec4 loads/stores, 1 Wave32 per workgroup, grid [16, cols, 1] = 64 WGs (1 wave on 84 CUs).
+// Bit-identical accumulation order to moe_combine.comp.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf ys;   // f32[8 x 2048] routed expert outputs, slot-major
+    F32Buf wts;  // f32[8]
+    F32Buf sh;   // f32[2048] shared expert output
+    F32Buf sg;   // f32[1] shared expert gate logit
+    F32Buf outv; // f32[2048]
+    uint sg_stride;
+    uint pad;
+    U32Buf map;  // u32[8 per column] or 0 = in place
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf { vec4 v[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
+    uint base = 8u * c;
+    uint s0 = base + 0u, s1 = base + 1u, s2 = base + 2u, s3 = base + 3u;
+    uint s4 = base + 4u, s5 = base + 5u, s6 = base + 6u, s7 = base + 7u;
+    if (uint64_t(p.map) != 0ul) {
+        s0 = p.map.v[s0]; s1 = p.map.v[s1]; s2 = p.map.v[s2]; s3 = p.map.v[s3];
+        s4 = p.map.v[s4]; s5 = p.map.v[s5]; s6 = p.map.v[s6]; s7 = p.map.v[s7];
+    }
+    float w0 = p.wts.v[base + 0u], w1 = p.wts.v[base + 1u];
+    float w2 = p.wts.v[base + 2u], w3 = p.wts.v[base + 3u];
+    float w4 = p.wts.v[base + 4u], w5 = p.wts.v[base + 5u];
+    float w6 = p.wts.v[base + 6u], w7 = p.wts.v[base + 7u];
+    float g = 1.0 / (1.0 + exp(-p.sg.v[c * p.sg_stride]));
+
+    V4Buf ys = V4Buf(uint64_t(p.ys));
+    V4Buf sh = V4Buf(uint64_t(p.sh));
+    V4Buf outv = V4Buf(uint64_t(p.outv));
+
+    vec4 a0 = ys.v[s0 * 512u + i];
+    vec4 a1 = ys.v[s1 * 512u + i];
+    vec4 a2 = ys.v[s2 * 512u + i];
+    vec4 a3 = ys.v[s3 * 512u + i];
+    vec4 acc = w0 * a0;
+    acc = acc + w1 * a1;
+    acc = acc + w2 * a2;
+    acc = acc + w3 * a3;
+
+    vec4 a4 = ys.v[s4 * 512u + i];
+    vec4 a5 = ys.v[s5 * 512u + i];
+    vec4 a6 = ys.v[s6 * 512u + i];
+    vec4 a7 = ys.v[s7 * 512u + i];
+    vec4 sv = sh.v[512u * c + i];
+    acc = acc + w4 * a4;
+    acc = acc + w5 * a5;
+    acc = acc + w6 * a6;
+    acc = acc + w7 * a7;
+
+    outv.v[512u * c + i] = acc + sv * g;
+}

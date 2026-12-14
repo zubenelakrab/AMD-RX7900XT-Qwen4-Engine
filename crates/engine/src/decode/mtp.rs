@@ -46,6 +46,21 @@ impl<'g> Decoder<'g> {
         );
         r.barrier();
         // res[s] = eh_proj · cat[s] for the 4 streams (same matrix, 4 inputs)
+        static EH_COLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let eh_cols = *EH_COLS
+            .get_or_init(|| std::env::var("AMD_ENGINE_MTP_EH_COLS").as_deref() == Ok("1"));
+        let eh_batch = if eh_cols {
+            crate::matvec::Batch::cols(4, 4096, 2048)
+        } else {
+            crate::matvec::Batch {
+                slots: 4,
+                ids: 0,
+                w_stride: 0,
+                x_stride: 4096,
+                y_stride: 2048,
+                ..crate::matvec::Batch::ONE
+            }
+        };
         k.mv.record_batch(
             r,
             m.eh_ty,
@@ -54,14 +69,7 @@ impl<'g> Decoder<'g> {
             2048,
             s.m_cat,
             s.m_res[0],
-            &crate::matvec::Batch {
-                slots: 4,
-                ids: 0,
-                w_stride: 0,
-                x_stride: 4096,
-                y_stride: 2048,
-                ..crate::matvec::Batch::ONE
-            },
+            &eh_batch,
         );
         r.barrier();
         let [r0, r1] = s.m_res;

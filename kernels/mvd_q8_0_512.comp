@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Rows-walking half-wave Q8_0 mat-vec for K = 512 (shared expert down: rows = 2048),
+// gated by AMD_ENGINE_MVD_Q8_512=1. 16 lanes/row (1 Q8_0 block per lane), 16 streams per 256-thread WG,
+// zero LDS, zero barriers, activations kept in registers across all RPG rows.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+layout(constant_id = 0) const uint NCOL = 1u;
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t w;
+    uint64_t x;
+    uint64_t y;
+    uint row_bytes;
+    uint units;
+    uint rows;
+    uint x_div;
+    uint64_t ids;
+    uint64_t w_stride;
+    uint x_stride;
+    uint y_stride;
+    uint x_col;
+    uint y_col;
+    uint64_t lut;
+} p;
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    uint j16 = t & 15u, stream = t >> 4;
+    bool odd = (j16 & 1u) != 0u;
+
+    vec4 xr[NCOL][8];
+    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+        XV4 xb = XV4(p.x + uint64_t(4u * c * p.x_col));
+        [[unroll]] for (uint g = 0u; g < 8u; g++) xr[c][g] = xb.v[8u * j16 + g];
+    }
+
+    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
+    uint iters = (rpg + 15u) / 16u;
+    uint64_t wa = p.w + uint64_t((34u * j16) & ~3u);
+
+    for (uint i = 0u; i < iters; i++) {
+        uint row = r0 + stream + 16u * i;
+        precise float a[NCOL];
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
+        if (row < rend) {
+            uint64_t ra = wa + uint64_t(row) * uint64_t(p.row_bytes);
+            uvec4 u0 = W32V4(ra).v[0], u1 = W32V4(ra).v[1];
+            uint q[9] = uint[9](u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w, W32(ra).v[8]);
+            float d = unpackHalf2x16(odd ? (q[0] >> 16) : q[0]).x;
+            precise float sm[NCOL];
+            [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                int qw = int(odd ? q[j + 1u] : ((q[j] >> 16) | (q[j + 1u] << 16)));
+                vec4 wv = vec4(
+                    float(bitfieldExtract(qw, 0, 8)),
+                    float(bitfieldExtract(qw, 8, 8)),
+                    float(bitfieldExtract(qw, 16, 8)),
+                    float(bitfieldExtract(qw, 24, 8))
+                );
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] += dot(wv, xr[c][j]);
+            }
+            [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * sm[c];
+        }
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+            float v = a[c];
+            for (uint o = 8u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+            if (j16 == 0u && row < rend) F32Buf(p.y).v[c * p.y_col + row] = v;
+        }
+    }
+}

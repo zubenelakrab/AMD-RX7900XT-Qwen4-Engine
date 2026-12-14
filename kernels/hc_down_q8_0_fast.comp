@@ -1,0 +1,145 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Low-VGPR align-2 Q8_0 HC mixer part A (AMD_ENGINE_HC_DOWN_FAST=1: 65 WGs, =2: 84-CU exact grid):
+// 1. Uses U32V4A2 align-2 128-bit loads at p.w + 34*t: eliminates all odd-block branches & shift-OR stitching.
+// 2. Computes xr[NCOL][8] before streaming row weights so gg[8] dies before q loads (256 -> ~192 VGPRs).
+// 3. Optional 84-CU balanced partition (GRID84=1): 8 WGs take 4 rows, 76 WGs take 3 rows = 84 WGs (0 idle CUs).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+layout(constant_id = 0) const uint LPR = 32;
+layout(constant_id = 1) const uint NCOL = 1;
+layout(constant_id = 2) const uint RPG = 4;
+layout(constant_id = 3) const uint GRID84 = 0;
+const uint EPI = RPG > 4u ? RPG : 4u;
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U32V4A2 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    V4 res;
+    V4 outv;
+    F32Buf inj;
+    V4 gamma;
+    uint64_t w;
+    uint64_t part;
+    uint64_t counter;
+    F32Buf fin;
+    uint row_bytes;
+    uint units;
+    uint rows;
+    float eps;
+} p;
+shared float red[NCOL * 8];
+shared float pw[NCOL * RPG * 8];
+
+void main() {
+    uint t = gl_LocalInvocationIndex, wave = t >> 5, s = t >> 6;
+    bool comb = uint64_t(p.outv) != 0ul;
+    uint r0, nr;
+    if (GRID84 != 0u) {
+        uint g = gl_WorkGroupID.x;
+        uint ng = gl_NumWorkGroups.x;
+        uint base = p.rows / ng;
+        uint extra = p.rows - base * ng;
+        nr = base + (g < extra ? 1u : 0u);
+        r0 = g * base + min(g, extra);
+    } else {
+        r0 = gl_WorkGroupID.x * RPG;
+        nr = min(p.rows, r0 + RPG) - min(p.rows, r0);
+    }
+
+    // 1. Issue row 0 Q8_0 weight load early (overlaps GDDR6 latency with L3 res/outv/gamma prologue!).
+    uint64_t wa = p.w + uint64_t(34u * t);
+    float d = 0.0;
+    uvec4 q0 = uvec4(0u), q1 = uvec4(0u);
+    if (nr > 0u) {
+        uint64_t ra0 = wa + uint64_t(r0) * uint64_t(p.row_bytes);
+        d  = unpackHalf2x16(uint(W16(ra0).v[0])).x;
+        q0 = U32V4A2(ra0 + 2ul).v[0];
+        q1 = U32V4A2(ra0 + 18ul).v[0];
+    }
+
+    // 2. Compute activations xr[NCOL][8] and stream sums of squares (gg[8] dies before row 1..nr loads).
+    vec4 gg[8], xr[NCOL][8];
+    float ssw[NCOL];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) gg[j] = p.gamma.v[8u * t + j];
+    if (comb) {
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+            float il = p.inj.v[4u * col + s];
+            float g = 2.0 * (1.0 / (1.0 + exp(-il)));
+            float ss = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; j += 2u) {
+                uint k4a = 8u * t + j;
+                uint k4b = k4a + 1u;
+                vec4 ra = p.res.v[2048u * col + k4a];
+                vec4 rb = p.res.v[2048u * col + k4b];
+                vec4 oa = p.outv.v[512u * col + (k4a & 511u)];
+                vec4 ob = p.outv.v[512u * col + (k4b & 511u)];
+                ra = ra + oa * g;
+                rb = rb + ob * g;
+                ss += dot(ra, ra) + dot(rb, rb);
+                xr[col][j]      = ra * gg[j];
+                xr[col][j + 1u] = rb * gg[j + 1u];
+            }
+            ssw[col] = subgroupAdd(ss);
+        }
+    } else {
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+            float ss = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                uint k4 = 8u * t + j;
+                vec4 r = p.res.v[2048u * col + k4];
+                ss += dot(r, r);
+                xr[col][j] = r * gg[j];
+            }
+            ssw[col] = subgroupAdd(ss);
+        }
+    }
+    if ((t & 31u) == 0u) {
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) red[col * 8u + wave] = ssw[col];
+    }
+
+    // 3. Software-pipelined Q8_0 row walk with align-2 128-bit loads (zero odd-block shifts/branches).
+    for (uint i = 0u; i < nr; i++) {
+        float nd = 0.0;
+        uvec4 nq0 = uvec4(0u), nq1 = uvec4(0u);
+        if (i + 1u < nr) {
+            uint64_t nra = wa + uint64_t(r0 + i + 1u) * uint64_t(p.row_bytes);
+            nd  = unpackHalf2x16(uint(W16(nra).v[0])).x;
+            nq0 = U32V4A2(nra + 2ul).v[0];
+            nq1 = U32V4A2(nra + 18ul).v[0];
+        }
+        uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+        float sm[NCOL];
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            int qw = int(qd[j]);
+            vec4 wv = vec4(float(bitfieldExtract(qw, 0, 8)), float(bitfieldExtract(qw, 8, 8)),
+                           float(bitfieldExtract(qw, 16, 8)), float(bitfieldExtract(qw, 24, 8)));
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] += dot(wv, xr[col][j]);
+        }
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+            float a = d * sm[col];
+            for (uint o = 16u; o > 0u; o >>= 1u) a += subgroupShuffleXor(a, o);
+            if ((t & 31u) == 0u) pw[(col * RPG + i) * 8u + wave] = a;
+        }
+        d = nd; q0 = nq0; q1 = nq1;
+    }
+
+    barrier();
+    if (t < NCOL * EPI) {
+        uint col = t / EPI, i = t % EPI, fb = col * 264u;
+        vec4 sc;
+        [[unroll]] for (uint q = 0u; q < 4u; q++)
+            sc[q] = 1.0 / sqrt((red[col * 8u + 2u * q] + red[col * 8u + 2u * q + 1u]) / 2048.0 + p.eps);
+        if (i < RPG && i < nr) {
+            uint o = (col * RPG + i) * 8u, row = r0 + i;
+            float li = 0.0;
+            [[unroll]] for (uint q = 0u; q < 4u; q++) li += sc[q] * (pw[o + 2u * q] + pw[o + 2u * q + 1u]);
+            float v = li * 0.25;
+            p.fin.v[fb + row] = row < 256u ? v / (1.0 + exp(-v)) : v;
+        }
+        if (gl_WorkGroupID.x == 0u && i < 4u) p.fin.v[fb + 260u + i] = sc[i];
+    }
+}

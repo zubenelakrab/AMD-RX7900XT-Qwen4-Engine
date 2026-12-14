@@ -8,16 +8,23 @@ pub struct GdnKernels {
     pub(crate) norm: Kernel,
     pub(crate) conv_win: Kernel,
     pub(crate) delta_win: Kernel,
+    pub(crate) delta_fast: bool,
 }
 
 impl GdnKernels {
     pub fn new(gpu: &Gpu) -> Result<GdnKernels> {
+        let delta_fast = std::env::var("AMD_ENGINE_GDN_FAST").as_deref() == Ok("1");
         Ok(GdnKernels {
             conv: gpu.kernel("gdn_conv", kernels::GDN_CONV, 32, &[])?,
             delta: gpu.kernel("gdn_delta", kernels::GDN_DELTA, 32, &[])?,
             norm: gpu.kernel("gdn_gnorm", kernels::GDN_GNORM, 32, &[])?,
             conv_win: gpu.kernel("gdn_conv_win", kernels::GDN_CONV_WIN, 32, &[])?,
-            delta_win: gpu.kernel("gdn_delta_win", kernels::GDN_DELTA_WIN, 32, &[])?,
+            delta_win: if delta_fast {
+                gpu.kernel("gdn_delta_win_fast", kernels::GDN_DELTA_WIN_FAST, 32, &[])?
+            } else {
+                gpu.kernel("gdn_delta_win", kernels::GDN_DELTA_WIN, 32, &[])?
+            },
+            delta_fast,
         })
     }
 
@@ -141,7 +148,7 @@ impl GdnKernels {
         r.barrier();
         r.dispatch(
             &self.delta_win,
-            [4, 32, 1],
+            [if self.delta_fast { 8 } else { 4 }, 32, 1],
             &DeltaWinArgs {
                 s: state,
                 step,
@@ -209,7 +216,7 @@ impl GdnKernels {
         );
         r.dispatch(
             &self.delta_win,
-            [4, 32, 1],
+            [if self.delta_fast { 8 } else { 4 }, 32, 1],
             &DeltaWinArgs {
                 s: state,
                 step,

@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Fused routed MoE gate + up + swiglu rows-walking kernel for Q4_K weights with K = 2048 (MTP blk.40!),
+// gated by AMD_ENGINE_MVR_Q4K_GU=1. Replaces 2 slow mv_q4_k dispatches + swiglu per draft step.
+// 64 lanes/row (1 Q4_K sub-block = 32 weights per lane), 4 streams per 256-thread WG.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+#include "kquant.glsl"
+#define ITER_MAX 16u
+layout(constant_id = 0) const uint NCOL = 1u;
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t w_gate;
+    uint64_t w_up;
+    uint64_t x;
+    uint64_t y;
+    uint row_bytes;
+    uint rows;
+    uint x_div;
+    uint pad;
+    uint64_t ids;
+    uint64_t w_gate_stride;
+    uint64_t w_up_stride;
+    uint x_stride;
+    uint y_stride;
+    uint64_t lut;
+} p;
+shared float pwg[ITER_MAX * 8];
+shared float pwu[ITER_MAX * 8];
+
+float eval_q4k_sub32(uint64_t ra, uint j, uint P, uint sh, vec4 xr[8], float xs) {
+    W128 w = W128(ra);
+    uvec4 h = w.v[0], q0 = w.v[1u + 2u * P], q1 = w.v[2u + 2u * P];
+    vec2 dm = unpackHalf2x16(h.x);
+    uvec2 sm = scale_min_k4(j, uint[3](h.y, h.z, h.w));
+    uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+    float s = 0.0;
+    [[unroll]] for (uint g = 0u; g < 8u; g++) {
+        uint q = (qd[g] >> sh) & 0x0F0F0F0Fu;
+        vec4 wv = vec4(q & 255u, (q >> 8) & 255u, (q >> 16) & 255u, q >> 24);
+        s += dot(wv, xr[g]);
+    }
+    return dm.x * float(sm.x) * s - dm.y * float(sm.y) * xs;
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    uint bslot = gl_WorkGroupID.y;
+    uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
+    uint sbk = t & 63u, stream = t >> 6, wave = t >> 5;
+
+    vec4 xr[8];
+    float xs = 0.0;
+    uint64_t xa = p.x + uint64_t(4u * (bslot / max(p.x_div, 1u)) * p.x_stride);
+    [[unroll]] for (uint g = 0u; g < 8u; g++) {
+        xr[g] = XV4(xa).v[8u * sbk + g];
+        xs += dot(vec4(1.0), xr[g]);
+    }
+
+    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
+    uint iters = (rpg + 3u) / 4u;
+    uint sb = sbk >> 3, j = sbk & 7u, P = j >> 1, sh = 4u * (j & 1u);
+    uint64_t wag = p.w_gate + uint64_t(e) * p.w_gate_stride + uint64_t(144u * sb);
+    uint64_t wau = p.w_up   + uint64_t(e) * p.w_up_stride   + uint64_t(144u * sb);
+
+    for (uint i = 0u; i < iters; i++) {
+        uint row = r0 + stream + 4u * i;
+        uint64_t roff = uint64_t(min(row, p.rows - 1u)) * uint64_t(p.row_bytes);
+        float vg = row < rend ? eval_q4k_sub32(wag + roff, j, P, sh, xr, xs) : 0.0;
+        for (uint o = 16u; o > 0u; o >>= 1u) vg += subgroupShuffleXor(vg, o);
+        if ((t & 31u) == 0u) pwg[i * 8u + wave] = vg;
+
+        float vu = row < rend ? eval_q4k_sub32(wau + roff, j, P, sh, xr, xs) : 0.0;
+        for (uint o = 16u; o > 0u; o >>= 1u) vu += subgroupShuffleXor(vu, o);
+        if ((t & 31u) == 0u) pwu[i * 8u + wave] = vu;
+    }
+    barrier();
+    uint row = r0 + t;
+    if (row < rend) {
+        uint off = (t / 4u) * 8u + 2u * (t & 3u);
+        float g = pwg[off] + pwg[off + 1u];
+        float u = pwu[off] + pwu[off + 1u];
+        F32Buf(p.y).v[bslot * p.y_stride + row] = g / (1.0 + exp(-g)) * u;
+    }
+}

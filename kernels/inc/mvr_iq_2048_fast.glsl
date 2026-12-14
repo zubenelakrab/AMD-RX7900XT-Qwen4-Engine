@@ -26,13 +26,11 @@ layout(push_constant, scalar) uniform P {
 } p;
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
 shared float pw[ITER_MAX * 8];
-shared uint iq_lds[IQ_LUT_WORDS];
 #include "mvr_iq_fast_common.glsl"
 
 void main() {
     uint t = gl_LocalInvocationIndex;
-    W32 lsrc = W32(p.lut + IQ_LUT_OFF);
-    for (uint i = t; i < IQ_LUT_WORDS; i += 256u) iq_lds[i] = lsrc.v[i];
+    iq_init_lds(p.lut, t);
 
     uint bslot = gl_WorkGroupID.y;
     uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;

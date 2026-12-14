@@ -311,7 +311,17 @@ impl MatVec {
         if let Some(d) = sh.dense_rows_kernel(ty, k, rows).filter(|_| {
             self.dense_rows && bt.cols <= 4 && bt.slots == 1 && bt.ids == 0 && bt.expert_cols == 1
         }) {
-            let rpg = d.rpg;
+            // For NCOL==1 (draft/step), cap K=2048 dense RPG at 16 so draft stays fully occupancy-hidden
+            // without losing the 84-CU exact multi-column RPG on verify windows (cols > 1).
+            let rpg = if bt.cols == 1 && k == 2048 {
+                match ty {
+                    GgmlType::Q6_K => sh.mvd6_rpg_1,
+                    GgmlType::Q4_K | GgmlType::IQ4_XS => d.rpg.min(16),
+                    _ => d.rpg,
+                }
+            } else {
+                d.rpg
+            };
             let key: Variant = (ty, d.wg, rpg, false, bt.cols, d.wave, 0);
             let mut ks = self.kernels.borrow_mut();
             let idx = match ks.iter().position(|e| e.0 == key) {
@@ -353,7 +363,8 @@ impl MatVec {
             assert!((1..=4).contains(&bt.expert_cols));
             assert!(bt.expert_cols == 1 || (bt.ids != 0 && bt.slots == 8 * bt.expert_cols));
             // without the dedup every slot is its own 1-column product
-            let expert_cols = if sh.dedup { bt.expert_cols } else { 1 };
+            let use_dedup = sh.dedup || (form == 3 && Self::iq_dedup_mode().1 && bt.ids != 0 && bt.expert_cols > 1);
+            let expert_cols = if use_dedup { bt.expert_cols } else { 1 };
             let key: Variant = (ty, 0, rpg, false, expert_cols, sh.wave, form);
             let mut ks = self.kernels.borrow_mut();
             let idx = match ks.iter().position(|e| e.0 == key) {
@@ -399,10 +410,12 @@ impl MatVec {
                 } else {
                     256
                 });
-        // unrolling pays only with many cheap units per lane (F32 router: 2.4 vs 5.5 µs; it slows the
-        // K-quant decoders through register pressure)
-        let unroll =
-            units / lpr >= 8 && matches!(ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::Q8_0);
+        let rows::Columns {
+            unroll,
+            ncol,
+            wave,
+            groups_z,
+        } = rows::skeleton_columns(ty, units / lpr, bt.cols, self.shapes.wave, sh.wave);
         // fewer lanes at many columns, each standing in for lanes of the form above (same bits)
         let mut vlpr = 0;
         if let Some(n) = sh.narrow(ty, k, rows, bt.cols).filter(|_| bt.slots == 1) {
@@ -412,16 +425,16 @@ impl MatVec {
             );
             (vlpr, lpr, wg) = (lpr, n.lpr, n.wg);
         }
-        assert!(wg >= lpr && wg.is_multiple_of(sh.wave));
-        let key: Variant = (ty, lpr, wg, unroll, bt.cols, sh.wave, vlpr);
+        assert!(wg >= lpr && wg.is_multiple_of(wave));
+        let key: Variant = (ty, lpr, wg, unroll, ncol, wave, vlpr);
         let mut ks = self.kernels.borrow_mut();
         let idx = match ks.iter().position(|e| e.0 == key) {
             Some(i) => i,
             None => {
-                let (name, spv) = Self::spirv(ty, bt.cols);
+                let (name, spv) = Self::spirv(ty, ncol);
                 let k = r
                     .gpu()
-                    .kernel(name, spv, sh.wave, &[lpr, wg, unroll as u32, bt.cols, vlpr])
+                    .kernel(name, spv, wave, &[lpr, wg, unroll as u32, ncol, vlpr])
                     .expect("mat-vec pipeline");
                 ks.push((key, k));
                 ks.len() - 1
@@ -445,12 +458,97 @@ impl MatVec {
             y_col: bt.y_col,
                 lut: self.iq_lut.addr,
         };
-        r.dispatch(kern, [rows.div_ceil(rpw), bt.slots, 1], &args);
+        r.dispatch(kern, [rows.div_ceil(rpw), bt.slots, groups_z], &args);
     }
 
     pub fn fused_gu_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("AMD_ENGINE_MVR_IQ_FUSED_GU").as_deref() == Ok("1"))
+    }
+
+    pub fn mvr_q4k_gu_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("AMD_ENGINE_MVR_Q4K_GU").as_deref() == Ok("1"))
+    }
+
+    pub fn mvd_q8_gu_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("AMD_ENGINE_MVD_Q8_GU").as_deref() == Ok("1"))
+    }
+
+    /// Fused shared-expert Q8_0 gate + up + swiglu (K=2048, opt-in `AMD_ENGINE_MVD_Q8_GU=1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_mvd_q8_gu(
+        &self,
+        r: &mut Recorder<'_>,
+        w_gate: u64,
+        w_up: u64,
+        rows: u32,
+        x: u64,
+        y: u64,
+        cols: u32,
+    ) -> bool {
+        if !Self::mvd_q8_gu_enabled() || !self.dense_rows || !(1..=4).contains(&cols) || rows < 64 {
+            return false;
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Q8GuArgs {
+            w_gate: u64,
+            w_up: u64,
+            x: u64,
+            y: u64,
+            row_bytes: u32,
+            rows: u32,
+            x_col: u32,
+            y_col: u32,
+        }
+        unsafe impl Args for Q8GuArgs {}
+        static Q8_GU_RPG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let rpg = *Q8_GU_RPG.get_or_init(|| {
+            std::env::var("MVD_Q8_GU_RPG")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16)
+        });
+        let wave = self.shapes.wave;
+        let key: Variant = (GgmlType::Q8_0, 2, rpg, true, cols, wave, 98);
+        let mut ks = self.kernels.borrow_mut();
+        let idx = match ks.iter().position(|e| e.0 == key) {
+            Some(i) => i,
+            None => {
+                let k = r
+                    .gpu()
+                    .kernel("mvd_q8_0_gu", kernels::MVD_Q8_0_GU, wave, &[cols])
+                    .expect("mvd_q8_0_gu pipeline");
+                ks.push((key, k));
+                ks.len() - 1
+            }
+        };
+        let args = Q8GuArgs {
+            w_gate,
+            w_up,
+            x,
+            y,
+            row_bytes: GgmlType::Q8_0.row_bytes(2048) as u32,
+            rows,
+            x_col: 2048,
+            y_col: rows,
+        };
+        r.dispatch(&ks[idx].1, [rows.div_ceil(rpg), 1, 1], &args);
+        true
+    }
+
+    /// Multi-column expert dedup for SC117 `mvr_iq*_2048_gu` / `mvr_iq*_512_fast`
+    /// (`AMD_ENGINE_MVR_IQ_DEDUP` = `1` | `gu` | `down`, default off).
+    pub fn iq_dedup_mode() -> (bool, bool) {
+        static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("AMD_ENGINE_MVR_IQ_DEDUP").as_deref() {
+            Ok("1") | Ok("both") => (true, true),
+            Ok("gu") => (true, false),
+            Ok("down") => (false, true),
+            _ => (false, false),
+        })
     }
 
     /// Fused MoE gate + up + swiglu for K=2048 SC117 IQ routed experts (opt-in `AMD_ENGINE_MVR_IQ_FUSED_GU=1`).
@@ -478,17 +576,38 @@ impl MatVec {
             GgmlType::IQ2_S => ("mvr_iq2_s_2048_gu", kernels::MVR_IQ2_S_2048_GU),
             GgmlType::IQ2_XS => ("mvr_iq2_xs_2048_gu", kernels::MVR_IQ2_XS_2048_GU),
             GgmlType::IQ2_XXS => ("mvr_iq2_xxs_2048_gu", kernels::MVR_IQ2_XXS_2048_GU),
+            GgmlType::Q4_K if Self::mvr_q4k_gu_enabled() => {
+                ("mvr_q4_k_2048_gu", kernels::MVR_Q4_K_2048_GU)
+            }
             _ => return false,
         };
         let width = if bt.ids != 0 { bt.slots / 8 } else { bt.cols };
+        let dedup_gu = Self::iq_dedup_mode().0 && bt.ids != 0 && (2..=4).contains(&width) && bt.slots == 8 * width;
+        let ncol = if dedup_gu { width } else { 1 };
         let wave = self.shapes.wave4.filter(|_| width == 4).unwrap_or(self.shapes.wave);
         let rpg = self.shapes.mvr_iq_rpg[0];
-        let key: Variant = (ty, 1, rpg, true, 1, wave, 99);
+        static OVERLAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let overlap = if ty == GgmlType::Q4_K {
+            0
+        } else {
+            *OVERLAP.get_or_init(|| match std::env::var("AMD_ENGINE_MVR_IQ_OVERLAP_GU").as_deref() {
+                Ok("1") => 1,
+                Ok("2") => 2,
+                _ => 0,
+            })
+        };
+        let key: Variant = (ty, 1, rpg, true, ncol, wave, 99 + overlap);
         let mut ks = self.kernels.borrow_mut();
         let idx = match ks.iter().position(|e| e.0 == key) {
             Some(i) => i,
             None => {
-                let k = r.gpu().kernel(name, spv, wave, &[]).expect("mvr_iq_gu pipeline");
+                let k = if ty == GgmlType::Q4_K {
+                    r.gpu().kernel(name, spv, wave, &[ncol]).expect("mvr_q4k_gu pipeline")
+                } else {
+                    r.gpu()
+                        .kernel(name, spv, wave, &[ncol, overlap])
+                        .expect("mvr_iq_gu pipeline")
+                };
                 ks.push((key, k));
                 ks.len() - 1
             }

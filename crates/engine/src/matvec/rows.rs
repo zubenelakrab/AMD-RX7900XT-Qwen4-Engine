@@ -67,6 +67,24 @@ pub struct Shapes {
     /// `AMD_ENGINE_MVR_IQ_FAST=1` (opt-in, default off): W16 wide loads + branchless sign-XOR + AHEAD=2 + tuned rpg for SC117 mvr_iq*.
     pub mvr_iq_fast: bool,
     pub mvr_iq_rpg: [u32; 2],
+    /// `AMD_ENGINE_MVD_Q6_K` (`1` | `2048` | `4096`, default off): rows-walking wide-load Q6_K kernel.
+    pub mvd_q6_k: (bool, bool),
+    pub mvd6_rpg: u32,
+    /// `AMD_ENGINE_MVD_Q4_K` (`1` | `2048` | `4096`, default off): rows-walking wide-load Q4_K kernel.
+    pub mvd_q4_k: (bool, bool),
+    /// `AMD_ENGINE_MVD_IQ4_XS` (`1` | `2048` | `4096`, default off): rows-walking LDS-LUT wide-load IQ4_XS kernel.
+    pub mvd_iq4_xs: (bool, bool),
+    /// `AMD_ENGINE_MVD_Q5_K_4096=1` (default off): extend mvd_q5_k to K=4096 (ssm_out).
+    pub mvd_q5_k_4096: bool,
+    /// `AMD_ENGINE_MVD_Q8_512=1` (default off): half-wave rows-walking Q8_0 for K=512 (sh_down).
+    pub mvd_q8_512: bool,
+    /// `AMD_ENGINE_MVD_BF16=1` (default off): rows-walking BF16 for K=2048 (beta_alpha, attn_k/v, indexer).
+    pub mvd_bf16: bool,
+    pub mvd_d_rpg: u32,
+    pub mvd_d2048_rpg: u32,
+    pub mvd_d2048_8k_rpg: Option<u32>,
+    pub mvd_d4096_rpg: u32,
+    pub mvd6_rpg_1: u32,
 }
 
 /// The default of [`Shapes::narrow`] (TODO K5, second run: −1.1 … −2.0 % of a 4-column window; `attn_q` 16 →
@@ -166,6 +184,18 @@ impl Shapes {
         narrow_cols: 4,
         mvr_iq_fast: false,
         mvr_iq_rpg: [32, 128],
+        mvd_q6_k: (false, false),
+        mvd6_rpg: 16,
+        mvd_q4_k: (false, false),
+        mvd_iq4_xs: (false, false),
+        mvd_q5_k_4096: false,
+        mvd_q8_512: false,
+        mvd_bf16: false,
+        mvd_d_rpg: 16,
+        mvd_d2048_rpg: 16,
+        mvd_d2048_8k_rpg: None,
+        mvd_d4096_rpg: 16,
+        mvd6_rpg_1: 16,
     };
 
     /// The defaults with the environment's overrides, read once per process.
@@ -213,6 +243,37 @@ impl Shapes {
                     env_u32("MVR_IQ_RPG_2048").unwrap_or(d.mvr_iq_rpg[0]),
                     env_u32("MVR_IQ_RPG_512").unwrap_or(d.mvr_iq_rpg[1]),
                 ],
+                mvd_q6_k: match std::env::var("AMD_ENGINE_MVD_Q6_K").as_deref() {
+                    Ok("1") | Ok("both") => (true, true),
+                    Ok("2048") => (true, false),
+                    Ok("4096") => (false, true),
+                    _ => (false, false),
+                },
+                mvd6_rpg: env_u32("MVD6_RPG").unwrap_or(d.mvd6_rpg),
+                mvd_q4_k: match std::env::var("AMD_ENGINE_MVD_Q4_K").as_deref() {
+                    Ok("1") | Ok("both") => (true, true),
+                    Ok("2048") => (true, false),
+                    Ok("4096") => (false, true),
+                    _ => (false, false),
+                },
+                mvd_iq4_xs: match std::env::var("AMD_ENGINE_MVD_IQ4_XS").as_deref() {
+                    Ok("1") | Ok("both") => (true, true),
+                    Ok("2048") => (true, false),
+                    Ok("4096") => (false, true),
+                    _ => (false, false),
+                },
+                mvd_q5_k_4096: std::env::var("AMD_ENGINE_MVD_Q5_K_4096").as_deref() == Ok("1"),
+                mvd_q8_512: std::env::var("AMD_ENGINE_MVD_Q8_512").as_deref() == Ok("1"),
+                mvd_bf16: std::env::var("AMD_ENGINE_MVD_BF16").as_deref() == Ok("1"),
+                mvd_d_rpg: env_u32("MVDD_RPG").unwrap_or(d.mvd_d_rpg),
+                mvd_d2048_rpg: env_u32("MVD_D2048_RPG")
+                    .or_else(|| env_u32("MVDD_RPG"))
+                    .unwrap_or(d.mvd_d2048_rpg),
+                mvd_d2048_8k_rpg: env_u32("MVD_D2048_8K_RPG"),
+                mvd_d4096_rpg: env_u32("MVD_D4096_RPG")
+                    .or_else(|| env_u32("MVDD_RPG"))
+                    .unwrap_or(d.mvd_d4096_rpg),
+                mvd6_rpg_1: env_u32("MVD6_RPG_1").unwrap_or(d.mvd6_rpg_1),
             };
             s.check();
             s
@@ -335,12 +396,83 @@ impl Shapes {
                 wg: 0,
                 wave: self.mvd_wave[0].unwrap_or(self.wave),
             }),
+            (GgmlType::Q5_K, 4096) if rows >= 64 && self.mvd_q5_k_4096 => Some(DenseRows {
+                name: "mvd_q5_k",
+                spv: kernels::MVD_Q5_K,
+                rpg: self.mvd_d4096_rpg.min(64),
+                wg: 128,
+                wave: self.wave,
+            }),
             (GgmlType::Q8_0, 4096) if rows >= 64 && self.mvd_q8_0 => Some(DenseRows {
                 name: "mvd_q8_0",
                 spv: kernels::MVD_Q8_0,
                 rpg: self.mvd8.0,
                 wg: self.mvd8.1,
                 wave: self.mvd_wave[1].unwrap_or(self.wave),
+            }),
+            (GgmlType::Q8_0, 512) if rows >= 64 && self.mvd_q8_512 => Some(DenseRows {
+                name: "mvd_q8_0_512",
+                spv: kernels::MVD_Q8_0_512,
+                rpg: 26, // 79 WGs + 4 moe_route WGs = 83 <= 84 CUs (1 wave!)
+                wg: 0,
+                wave: self.wave,
+            }),
+            (GgmlType::Q6_K, 2048) if rows >= 64 && self.mvd_q6_k.0 => Some(DenseRows {
+                name: "mvd_q6_k",
+                spv: kernels::MVD_Q6_K,
+                rpg: self.mvd6_rpg,
+                wg: 64,
+                wave: self.wave,
+            }),
+            (GgmlType::Q6_K, 4096) if rows >= 64 && self.mvd_q6_k.1 => Some(DenseRows {
+                name: "mvd_q6_k",
+                spv: kernels::MVD_Q6_K,
+                rpg: self.mvd_d4096_rpg.min(64),
+                wg: 128,
+                wave: self.wave,
+            }),
+            (GgmlType::Q4_K, 2048) if rows >= 64 && self.mvd_q4_k.0 => Some(DenseRows {
+                name: "mvd_q4_k",
+                spv: kernels::MVD_Q4_K,
+                rpg: if rows <= 8192 {
+                    self.mvd_d2048_8k_rpg.unwrap_or(self.mvd_d2048_rpg)
+                } else {
+                    self.mvd_d2048_rpg
+                },
+                wg: 64,
+                wave: self.wave,
+            }),
+            (GgmlType::Q4_K, 4096) if rows >= 64 && self.mvd_q4_k.1 => Some(DenseRows {
+                name: "mvd_q4_k",
+                spv: kernels::MVD_Q4_K,
+                rpg: self.mvd_d4096_rpg.min(64),
+                wg: 128,
+                wave: self.wave,
+            }),
+            (GgmlType::IQ4_XS, 2048) if rows >= 64 && self.mvd_iq4_xs.0 => Some(DenseRows {
+                name: "mvd_iq4_xs",
+                spv: kernels::MVD_IQ4_XS,
+                rpg: if rows <= 8192 {
+                    self.mvd_d2048_8k_rpg.unwrap_or(self.mvd_d2048_rpg)
+                } else {
+                    self.mvd_d2048_rpg
+                },
+                wg: 64,
+                wave: self.wave,
+            }),
+            (GgmlType::IQ4_XS, 4096) if rows >= 64 && self.mvd_iq4_xs.1 => Some(DenseRows {
+                name: "mvd_iq4_xs",
+                spv: kernels::MVD_IQ4_XS,
+                rpg: self.mvd_d4096_rpg.min(64),
+                wg: 128,
+                wave: self.wave,
+            }),
+            (GgmlType::BF16, 2048) if rows >= 64 && self.mvd_bf16 => Some(DenseRows {
+                name: "mvd_bf16",
+                spv: kernels::MVD_BF16,
+                rpg: if rows <= 256 { 4 } else { 8 },
+                wg: 0,
+                wave: self.wave,
             }),
             _ => None,
         }
@@ -363,4 +495,41 @@ pub struct DenseRows {
 /// [`Shapes::dense_rows_kernel`] of the process's shapes ([`Shapes::from_env`]).
 pub fn dense_rows_kernel(ty: GgmlType, k: u64, rows: u32) -> Option<DenseRows> {
     Shapes::from_env().dense_rows_kernel(ty, k, rows)
+}
+
+/// Shader specialization and dispatch depth for a skeleton mat-vec.
+pub(super) struct Columns {
+    pub unroll: bool,
+    pub ncol: u32,
+    pub wave: u32,
+    pub groups_z: u32,
+}
+
+/// Issue #13: unrolling changes the addition tree, so keep it identical at every width.
+/// Give each column its own workgroup in Z and reuse the step pipeline, including its
+/// wave size. Grid Y remains available for indexed batches.
+pub(super) fn skeleton_columns(
+    ty: GgmlType,
+    units_per_lane: u32,
+    cols: u32,
+    step_wave: u32,
+    window_wave: u32,
+) -> Columns {
+    let unroll =
+        units_per_lane >= 8 && matches!(ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::Q8_0);
+    if unroll {
+        Columns {
+            unroll,
+            ncol: 1,
+            wave: step_wave,
+            groups_z: cols,
+        }
+    } else {
+        Columns {
+            unroll,
+            ncol: cols,
+            wave: window_wave,
+            groups_z: 1,
+        }
+    }
 }

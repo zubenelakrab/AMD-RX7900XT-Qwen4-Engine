@@ -24,6 +24,7 @@
 #include "kquant.glsl"
 #define ITER_MAX 32u
 layout(constant_id = 0) const uint NCOL = 1u;
+layout(constant_id = 1) const uint LPR = 64u;
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
     uint64_t w;        // address of row 0
@@ -44,7 +45,9 @@ layout(push_constant, scalar) uniform P {
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
 shared float pw[NCOL * ITER_MAX * 8];
 void main() {
-    uint t = gl_LocalInvocationIndex, sbk = t & 63u, stream = t >> 6, wave = t >> 5;
+    const uint STREAMS = 256u / LPR;
+    const uint WPR = LPR / 32u;
+    uint t = gl_LocalInvocationIndex, sbk = t & (LPR - 1u), stream = t / LPR, wave = t >> 5;
     vec4 xr[NCOL][8];
     float xs[NCOL];
     [[unroll]] for (uint c = 0u; c < NCOL; c++) {
@@ -57,11 +60,11 @@ void main() {
     }
     uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
     uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
-    uint iters = (rpg + 3u) / 4u;                     // uniform
+    uint iters = (rpg + STREAMS - 1u) / STREAMS;      // uniform
     uint sb = sbk >> 3, j = sbk & 7u, P = j >> 1, sh = 4u * (j & 1u);
     uint64_t wa = p.w + uint64_t(176u * sb);
     for (uint i = 0u; i < iters; i++) {
-        uint row = r0 + stream + 4u * i;
+        uint row = r0 + stream + STREAMS * i;
         precise float a[NCOL];
         [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
         if (row < rend) {                             // uniform per wave
@@ -89,13 +92,15 @@ void main() {
         }
     }
     barrier();
-    // One lane per row joins its two wave sums.
+    // One lane per row joins its wave sums (2 waves at K=2048, 4 at K=4096).
     uint row = r0 + t;
     if (row < rend) {
-        uint off = (t / 4u) * 8u + 2u * (t & 3u);
+        uint off = (t / STREAMS) * 8u + WPR * (t % STREAMS);
         [[unroll]] for (uint c = 0u; c < NCOL; c++) {
             uint o = c * ITER_MAX * 8u + off;
-            F32Buf(p.y).v[c * p.y_col + row] = pw[o] + pw[o + 1u];
+            float sum = pw[o] + pw[o + 1u];
+            if (WPR == 4u) sum += (pw[o + 2u] + pw[o + 3u]);
+            F32Buf(p.y).v[c * p.y_col + row] = sum;
         }
     }
 }

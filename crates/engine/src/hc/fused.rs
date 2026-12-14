@@ -99,6 +99,10 @@ pub struct HcShape {
     pub plain: bool,
     /// `AMD_ENGINE_HC_UP_Q8_FAST=1` (opt-in, default off): POS=16 full-occupancy Q8_0 part B.
     pub up_q8_fast: bool,
+    /// `HC_UP_PASSES`: 1 = 16 pos/WG (128 WGs), 2 = 32 pos/WG (64 WGs, 1 wave on 84 CUs).
+    pub up_passes: u32,
+    /// `AMD_ENGINE_HC_DOWN_FAST`: 0 = stock hc_down_q8_0, 1 = align-2 192-VGPR 65-WG.
+    pub down_fast: u32,
 }
 
 impl HcShape {
@@ -108,6 +112,8 @@ impl HcShape {
         down_g: 44,
         plain: false,
         up_q8_fast: false,
+        up_passes: 1,
+        down_fast: 0,
     };
 
     /// The defaults with the environment's overrides, read once per process.
@@ -126,6 +132,8 @@ impl HcShape {
                 down_g: num("HC_DOWN_G", d.down_g),
                 plain: std::env::var("HC_PLAIN").is_ok_and(|v| v != "0"),
                 up_q8_fast: std::env::var("AMD_ENGINE_HC_UP_Q8_FAST").as_deref() == Ok("1"),
+                up_passes: num("HC_UP_PASSES", d.up_passes),
+                down_fast: num("AMD_ENGINE_HC_DOWN_FAST", d.down_fast),
             };
             s.check();
             s
@@ -179,6 +187,7 @@ impl HcFused {
         }
         let (name, spv, k): (&'static str, &[u8], u64) = match (a, ty) {
             (true, GgmlType::Q8_0) if sh.xp => ("xp_hc_down_q8_0", kernels::XP_HC_DOWN_Q8_0, 512),
+            (true, GgmlType::Q8_0) if sh.down_fast > 0 => ("hc_down_q8_0_fast", kernels::HC_DOWN_Q8_0_FAST, 512),
             (true, GgmlType::Q8_0) => ("hc_down_q8_0", kernels::HC_DOWN_Q8_0, 512),
             (true, GgmlType::Q5_K) => ("hc_down_q5_k", kernels::HC_DOWN_Q5_K, 512),
             (true, GgmlType::Q4_K) => ("hc_down_q4_k", kernels::HC_DOWN_Q4_K, 512),
@@ -197,12 +206,13 @@ impl HcFused {
         } else {
             crate::matvec::lanes_per_row((k / unit_weights(ty)) as u32)
         };
-        // the new Q8_0 part A takes its rows per workgroup as constant 2
-        let spec = [lpr, cols, sh.down_rpg];
-        let n = if a && ty == GgmlType::Q8_0 && !sh.xp {
-            3
+        let grid84 = u32::from(sh.down_fast == 2);
+        let (spec, n) = if a && ty == GgmlType::Q8_0 && !sh.xp {
+            ([lpr, cols, sh.down_rpg, grid84], if sh.down_fast > 0 { 4 } else { 3 })
+        } else if !a && ty == GgmlType::Q8_0 && sh.up_q8_fast {
+            ([lpr, cols, sh.up_passes, 0], 3)
         } else {
-            2
+            ([lpr, cols, 0, 0], 2)
         };
         ks.push((key, gpu.kernel(name, spv, 32, &spec[..n])?));
         Ok(ks.len() - 1)
@@ -302,6 +312,8 @@ impl HcFused {
                     if w.down_ty == GgmlType::Q8_0 {
                         if self.shape.xp {
                             self.shape.down_g
+                        } else if self.shape.down_fast == 2 {
+                            84
                         } else {
                             rows.div_ceil(self.shape.down_rpg)
                         }
@@ -337,8 +349,10 @@ impl HcFused {
             kern,
             // hc_up_q6_k.comp takes 16 positions per workgroup, inc/hc_up.glsl UP_POS
             [
-                2048 / if w.up_ty == GgmlType::Q6_K || (w.up_ty == GgmlType::Q8_0 && self.shape.up_q8_fast) {
+                2048 / if w.up_ty == GgmlType::Q6_K {
                     16
+                } else if w.up_ty == GgmlType::Q8_0 && self.shape.up_q8_fast {
+                    16 * self.shape.up_passes
                 } else {
                     UP_POS
                 },

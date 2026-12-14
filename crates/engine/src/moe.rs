@@ -23,6 +23,9 @@ pub(crate) struct RouteArgs {
     pub(crate) logits: u64,
     pub(crate) ids: u64,
     pub(crate) wts: u64,
+    pub(crate) w_sg: u64,
+    pub(crate) x: u64,
+    pub(crate) sgate: u64,
 }
 unsafe impl Args for RouteArgs {}
 
@@ -161,19 +164,34 @@ impl MoeScratch {
 
 pub struct MoeKernels {
     pub(crate) route: Kernel,
+    pub(crate) route_sg: bool,
     pub(crate) swiglu: Kernel,
     /// `swiglu` writing f16 tiles for the prefill GEMM (`swiglu_pack16.comp`, TODO F11).
     pub(crate) swiglu_pack: Kernel,
     pub(crate) combine: Kernel,
+    pub(crate) combine_fast: Option<Kernel>,
 }
 
 impl MoeKernels {
     pub fn new(gpu: &Gpu) -> Result<MoeKernels> {
+        let route_fast = std::env::var("AMD_ENGINE_MOE_ROUTE_FAST").as_deref() == Ok("1");
+        let route_sg = route_fast && std::env::var("AMD_ENGINE_MOE_ROUTE_SG").as_deref() == Ok("1");
+        let combine_fast = std::env::var("AMD_ENGINE_MOE_COMBINE_FAST").as_deref() == Ok("1");
         Ok(MoeKernels {
-            route: gpu.kernel("moe_route", kernels::MOE_ROUTE, 32, &[])?,
+            route: if route_fast {
+                gpu.kernel("moe_route_fast", kernels::MOE_ROUTE_FAST, 32, &[])?
+            } else {
+                gpu.kernel("moe_route", kernels::MOE_ROUTE, 32, &[])?
+            },
+            route_sg,
             swiglu: gpu.kernel("swiglu", kernels::SWIGLU, 32, &[])?,
             swiglu_pack: gpu.kernel("swiglu_pack16", kernels::SWIGLU_PACK16, 32, &[])?,
             combine: gpu.kernel("moe_combine", kernels::MOE_COMBINE, 32, &[])?,
+            combine_fast: if combine_fast {
+                Some(gpu.kernel("moe_combine_fast", kernels::MOE_COMBINE_FAST, 32, &[])?)
+            } else {
+                None
+            },
         })
     }
 
@@ -252,10 +270,21 @@ impl MoeKernels {
         if routed {
             one(r, &w.router, 2048, 256, x, s.logits);
         }
+        let mut fused_sh = false;
+        let fuse_sg = self.route_sg && routed && shared && w.sh_gate_inp.ty == GgmlType::F32;
         if shared {
-            one(r, &w.sh_gate, 2048, FF, x, s.sg);
-            one(r, &w.sh_up, 2048, FF, x, s.su);
-            one(r, &w.sh_gate_inp, 2048, 1, x, s.sgate);
+            if w.sh_gate.ty == GgmlType::Q8_0
+                && w.sh_up.ty == GgmlType::Q8_0
+                && mv.record_mvd_q8_gu(r, w.sh_gate.addr, w.sh_up.addr, FF, x, s.sh, cols)
+            {
+                fused_sh = true;
+            } else {
+                one(r, &w.sh_gate, 2048, FF, x, s.sg);
+                one(r, &w.sh_up, 2048, FF, x, s.su);
+            }
+            if !fuse_sg {
+                one(r, &w.sh_gate_inp, 2048, 1, x, s.sgate);
+            }
         }
         r.barrier();
         // 2. routing; shared expert activation
@@ -267,11 +296,17 @@ impl MoeKernels {
                     logits: s.logits,
                     ids: s.ids,
                     wts: s.wts,
+                    w_sg: if fuse_sg { w.sh_gate_inp.addr } else { 0 },
+                    x: if fuse_sg { x } else { 0 },
+                    sgate: if fuse_sg { s.sgate } else { 0 },
                 },
             );
         }
-        if shared {
+        if shared && !fused_sh {
             self.swiglu(r, s.sg, s.su, s.sh, cols * FF);
+        } else if shared && fused_sh {
+            // Overlap shared down (86 WGs) on the 80 idle CUs while `self.route` (4 WGs) runs!
+            one(r, &w.sh_down, FF as u64, 2048, s.sh, s.sy);
         }
         r.barrier();
         // 3. routed gate/up over the hit list; shared down
@@ -308,7 +343,7 @@ impl MoeKernels {
                 mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
             }
         }
-        if shared {
+        if shared && !fused_sh {
             one(r, &w.sh_down, FF as u64, 2048, s.sh, s.sy);
         }
         r.barrier();
@@ -342,25 +377,29 @@ impl MoeKernels {
         }
         r.barrier();
         // 6. weighted sum + gated shared expert
-        r.dispatch(
-            &self.combine,
-            [8, cols, 1],
-            &CombineArgs {
-                ys: s.ys,
-                wts: s.wts,
-                sh: s.sy,
-                sg: s.sgate,
-                out,
-                sg_stride: 1,
-                pad: 0,
-                map: 0,
-            },
-        );
+        let cargs = CombineArgs {
+            ys: s.ys,
+            wts: s.wts,
+            sh: s.sy,
+            sg: s.sgate,
+            out,
+            sg_stride: 1,
+            pad: 0,
+            map: 0,
+        };
+        if let Some(cf) = &self.combine_fast {
+            r.dispatch(cf, [16, cols, 1], &cargs);
+        } else {
+            r.dispatch(&self.combine, [8, cols, 1], &cargs);
+        }
     }
 
     pub fn destroy(self, gpu: &Gpu) {
         for k in [self.route, self.swiglu, self.swiglu_pack, self.combine] {
             gpu.destroy_kernel(k);
+        }
+        if let Some(cf) = self.combine_fast {
+            gpu.destroy_kernel(cf);
         }
     }
 }
