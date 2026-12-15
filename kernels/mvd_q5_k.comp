@@ -47,14 +47,19 @@ shared float pw[NCOL * ITER_MAX * 8];
 void main() {
     const uint STREAMS = 256u / LPR;
     const uint WPR = LPR / 32u;
+    const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+    const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
     uint t = gl_LocalInvocationIndex, sbk = t & (LPR - 1u), stream = t / LPR, wave = t >> 5;
-    vec4 xr[NCOL][8];
+    vec4 xr[NCOL_F32][8];
+    uvec2 xh[NCOL_F16][8];
     float xs[NCOL];
     [[unroll]] for (uint c = 0u; c < NCOL; c++) {
         precise float s = 0.0;
         [[unroll]] for (uint g = 0u; g < 8u; g++) {
-            xr[c][g] = XV4(p.x + uint64_t(4u * c * p.x_col)).v[8u * sbk + g];
-            s += dot(vec4(1.0), xr[c][g]);
+            vec4 xv = XV4(p.x + uint64_t(4u * c * p.x_col)).v[8u * sbk + g];
+            if (NCOL <= 4u) xr[c][g] = xv;
+            else xh[c][g] = pack_f16v4(xv);
+            s += dot(vec4(1.0), xv);
         }
         xs[c] = s;
     }
@@ -65,7 +70,7 @@ void main() {
     uint64_t wa = p.w + uint64_t(176u * sb);
     for (uint i = 0u; i < iters; i++) {
         uint row = r0 + stream + STREAMS * i;
-        precise float a[NCOL];
+        float a[NCOL];
         [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
         if (row < rend) {                             // uniform per wave
             W128 w = W128(wa + uint64_t(row) * uint64_t(p.row_bytes));
@@ -74,16 +79,34 @@ void main() {
             uvec2 sm = scale_min_k4(j, uint[3](h.y, h.z, h.w));
             uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
             uint hd[8] = uint[8](h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w);
-            precise float s[NCOL];
-            [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = 0.0;
-            [[unroll]] for (uint g = 0u; g < 8u; g++) {
-                // four 5-bit quants, one per byte
-                uint q = ((qd[g] >> sh) & 0x0F0F0F0Fu) | (((hd[g] >> j) & 0x01010101u) << 4);
-                vec4 wv = vec4(q & 255u, (q >> 8) & 255u, (q >> 16) & 255u, q >> 24);
-                [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] += dot(wv, xr[c][g]);
+            if (NCOL <= 4u) {
+                precise float s[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = 0.0;
+                [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                    uint q = ((qd[g] >> sh) & 0x0F0F0F0Fu) | (((hd[g] >> j) & 0x01010101u) << 4);
+                    vec4 wv = vec4(q & 255u, (q >> 8) & 255u, (q >> 16) & 255u, q >> 24);
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] += dot(wv, xr[c][g]);
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++)
+                    a[c] = dm.x * float(sm.x) * s[c] - dm.y * float(sm.y) * xs[c];
+            } else {
+                // Packed FP16 accumulation (v_pk_fma_f16 on RDNA 3 = 2x FMAs/clock, scaled by 1/16 to prevent f16 overflow).
+                f16vec2 sh2[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) sh2[c] = f16vec2(0.0);
+                [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                    uint q = ((qd[g] >> sh) & 0x0F0F0F0Fu) | (((hd[g] >> j) & 0x01010101u) << 4);
+                    f16vec2 w0 = f16vec2(float16_t(q & 255u), float16_t((q >> 8) & 255u)) * float16_t(0.0625);
+                    f16vec2 w1 = f16vec2(float16_t((q >> 16) & 255u), float16_t(q >> 24)) * float16_t(0.0625);
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                        sh2[c] = fma(w0, unpackFloat2x16(xh[c][g].x), sh2[c]);
+                        sh2[c] = fma(w1, unpackFloat2x16(xh[c][g].y), sh2[c]);
+                    }
+                }
+                float dsc = dm.x * float(sm.x) * 16.0;
+                float dmn = dm.y * float(sm.y);
+                [[unroll]] for (uint c = 0u; c < NCOL; c++)
+                    a[c] = fma(dsc, float(sh2[c].x) + float(sh2[c].y), -dmn * xs[c]);
             }
-            [[unroll]] for (uint c = 0u; c < NCOL; c++)
-                a[c] = dm.x * float(sm.x) * s[c] - dm.y * float(sm.y) * xs[c];
         }
         [[unroll]] for (uint c = 0u; c < NCOL; c++) {
             float v = a[c];

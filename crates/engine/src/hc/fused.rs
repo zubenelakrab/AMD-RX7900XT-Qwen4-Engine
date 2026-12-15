@@ -178,7 +178,7 @@ impl HcFused {
 
     /// Index of the pipeline for part A / B, weight type and column count (created on first use).
     fn kernel(&self, gpu: &Gpu, a: bool, ty: GgmlType, cols: u32) -> Result<usize> {
-        assert!((1..=4).contains(&cols), "1..=4 columns");
+        assert!((1..=crate::decode::MAX_COLS as u32).contains(&cols), "1..=MAX_COLS columns");
         let sh = self.shape;
         let key = (a, ty, cols, sh);
         let mut ks = self.kernels.borrow_mut();

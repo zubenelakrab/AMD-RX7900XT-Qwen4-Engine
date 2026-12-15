@@ -225,14 +225,93 @@ impl<'g> Decoder<'g> {
                 self.gpu.record(self.timed)?
             };
             let slot = |i: u64| st + STEP_MTP_POS + 16 * i;
-            for k in 1..=n_catch as u64 {
-                self.record_mtp_step(
-                    &mut r,
-                    st + STEP_WIN_TOK + 4 * k,
-                    slot(k - 1),
-                    self.win_last.1 + (k - 1) * 8192 * 4,
-                    MtpRun::Cell,
+            if n_catch >= 2 && !self.mtp_full_cell {
+                // Batched MTP catch-up: runs all `n_catch` accepted window cells together in one
+                // multi-column pass (reads hc_attn and attn k/v/ik ONCE instead of `n_catch` times).
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct InArgs {
+                    tok: u64,
+                    emb: u64,
+                    enorm: u64,
+                    hnorm: u64,
+                    h: u64,
+                    cat: u64,
+                    eps: f32,
+                    pad: u32,
+                }
+                unsafe impl Args for InArgs {}
+                let (k, ws, m) = (&self.k, &self.ws, &self.mtp);
+                let cat_buf = ws.logits; // idle during draft (>= 9 MiB)
+                let res0 = if self.win_last.1 == ws.res[0] { ws.res[1] } else { ws.res[0] };
+                r.dispatch(
+                    &k.mtp_in,
+                    [4, n_catch, 1],
+                    &InArgs {
+                        tok: st + STEP_WIN_TOK + 4,
+                        emb: self.ple.emb,
+                        enorm: m.enorm,
+                        hnorm: m.hnorm,
+                        h: self.win_last.1,
+                        cat: cat_buf,
+                        eps: self.eps,
+                        pad: 0,
+                    },
                 );
+                r.barrier();
+                // eh_proj: 4 streams per token, batched in chunks of up to 2 tokens (8 cols)
+                let mut done = 0u32;
+                while done < n_catch {
+                    let take = (n_catch - done).min(2);
+                    let x_off = cat_buf + done as u64 * 4 * 4096 * 4;
+                    let y_off = res0 + done as u64 * 4 * 2048 * 4;
+                    k.mv.record_batch(
+                        &mut r,
+                        m.eh_ty,
+                        m.eh,
+                        4096,
+                        2048,
+                        x_off,
+                        y_off,
+                        &crate::matvec::Batch::cols(take * 4, 4096, 2048),
+                    );
+                    done += take;
+                }
+                r.barrier();
+                self.record_mixer(
+                    &mut r,
+                    true,
+                    &m.hc_attn,
+                    res0,
+                    None,
+                    ws.logits,
+                    ws.mixed,
+                    ws.inj[0],
+                    n_catch,
+                );
+                r.barrier();
+                k.attn.record_append_cols(
+                    &mut r,
+                    &k.mv,
+                    &m.attn,
+                    &ws.attn,
+                    &m.cache,
+                    self.eps,
+                    self.rope_base,
+                    slot(0),
+                    ws.mixed,
+                    n_catch,
+                );
+            } else {
+                for k in 1..=n_catch as u64 {
+                    self.record_mtp_step(
+                        &mut r,
+                        st + STEP_WIN_TOK + 4 * k,
+                        slot(k - 1),
+                        self.win_last.1 + (k - 1) * 8192 * 4,
+                        MtpRun::Cell,
+                    );
+                }
             }
             let (mut t, mut h) = (st + STEP_MTP_TOK, h0);
             for i in 0..depth.max(1) as u64 {

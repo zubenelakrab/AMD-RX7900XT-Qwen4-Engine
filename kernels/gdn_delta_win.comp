@@ -32,9 +32,9 @@ void gate(F32Buf ba, uint col, uint j, out float beta, out float decay) {
 }
 void main() {
     uint j = gl_WorkGroupID.y, h = j % 16u, lane = gl_SubgroupInvocationID;
-    uint n = min(p.step.v[2], 4u);
-    float beta_c[4], decay_c[4], beta_n[4], decay_n[4];
-    vec4 k_c[4], k_n[4], q_n[4];
+    uint n = min(p.step.v[2], 12u);
+    float beta_c[12], decay_c[12], beta_n[12], decay_n[12];
+    vec4 k_c[12], k_n[12], q_n[12];
     for (uint i = 0u; i < n; i++) {
         gate(p.st_ba, i, j, beta_c[i], decay_c[i]);
         k_c[i] = p.st_qkv.v[2048u * i + 512u + h * 32u + lane];

@@ -28,7 +28,10 @@ layout(push_constant, scalar) uniform P {
     uint rows_down;
     uint pad;
 } p;
-shared vec4 lo[NCOL * 64];
+const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
+shared vec4 lo[NCOL_F32 * 64];
+shared uvec2 lo_h[NCOL_F16 * 64];
 shared float gs[PASSES * NCOL * 4 * POS];
 
 void eval_two_q8_blocks(uint64_t wa, uint lane, out float acc[NCOL]) {
@@ -41,40 +44,88 @@ void eval_two_q8_blocks(uint64_t wa, uint lane, out float acc[NCOL]) {
     // Block 0 (bytes 0..33: f16 d in qw[0].lo, 32 int8s at bytes 2..33)
     {
         float d0 = unpackHalf2x16(qw[0]).x;
-        float s[NCOL];
-        [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] = 0.0;
-        [[unroll]] for (uint g = 0u; g < 8u; g++) {
-            int qword = int((qw[g] >> 16) | (qw[g + 1u] << 16));
-            vec4 wv = vec4(float(bitfieldExtract(qword, 0, 8)), float(bitfieldExtract(qword, 8, 8)),
-                           float(bitfieldExtract(qword, 16, 8)), float(bitfieldExtract(qword, 24, 8)));
-            uint li = 16u * lane + g;
-            [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+        if (NCOL <= 4u) {
+            float s[NCOL];
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] = 0.0;
+            [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                int qword = int((qw[g] >> 16) | (qw[g + 1u] << 16));
+                vec4 wv = vec4(float(bitfieldExtract(qword, 0, 8)), float(bitfieldExtract(qword, 8, 8)),
+                               float(bitfieldExtract(qword, 16, 8)), float(bitfieldExtract(qword, 24, 8)));
+                uint li = 16u * lane + g;
+                [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+            }
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d0 * s[col];
+        } else {
+            f16vec2 sh2[NCOL];
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) sh2[col] = f16vec2(0.0);
+            [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                int qword = int((qw[g] >> 16) | (qw[g + 1u] << 16));
+                f16vec2 w0 = f16vec2(float16_t(bitfieldExtract(qword, 0, 8)), float16_t(bitfieldExtract(qword, 8, 8))) * float16_t(0.0078125);
+                f16vec2 w1 = f16vec2(float16_t(bitfieldExtract(qword, 16, 8)), float16_t(bitfieldExtract(qword, 24, 8))) * float16_t(0.0078125);
+                uint li = 16u * lane + g;
+                [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+                    uvec2 x = lo_h[col * 64u + li];
+                    sh2[col] = fma(w0, unpackFloat2x16(x.x), sh2[col]);
+                    sh2[col] = fma(w1, unpackFloat2x16(x.y), sh2[col]);
+                }
+            }
+            float d0s = d0 * 128.0;
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d0s * (float(sh2[col].x) + float(sh2[col].y));
         }
-        [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d0 * s[col];
     }
     // Block 1 (bytes 34..67: f16 d in qw[8].hi, 32 int8s word-aligned in qw[9..16])
     {
         float d1 = unpackHalf2x16(qw[8] >> 16).x;
-        float s[NCOL];
-        [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] = 0.0;
-        [[unroll]] for (uint g = 0u; g < 8u; g++) {
-            int qword = int(qw[9u + g]);
-            vec4 wv = vec4(float(bitfieldExtract(qword, 0, 8)), float(bitfieldExtract(qword, 8, 8)),
-                           float(bitfieldExtract(qword, 16, 8)), float(bitfieldExtract(qword, 24, 8)));
-            uint li = 16u * lane + 8u + g;
-            [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+        if (NCOL <= 4u) {
+            float s[NCOL];
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] = 0.0;
+            [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                int qword = int(qw[9u + g]);
+                vec4 wv = vec4(float(bitfieldExtract(qword, 0, 8)), float(bitfieldExtract(qword, 8, 8)),
+                               float(bitfieldExtract(qword, 16, 8)), float(bitfieldExtract(qword, 24, 8)));
+                uint li = 16u * lane + 8u + g;
+                [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+            }
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d1 * s[col];
+        } else {
+            f16vec2 sh2[NCOL];
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) sh2[col] = f16vec2(0.0);
+            [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                int qword = int(qw[9u + g]);
+                f16vec2 w0 = f16vec2(float16_t(bitfieldExtract(qword, 0, 8)), float16_t(bitfieldExtract(qword, 8, 8))) * float16_t(0.0078125);
+                f16vec2 w1 = f16vec2(float16_t(bitfieldExtract(qword, 16, 8)), float16_t(bitfieldExtract(qword, 24, 8))) * float16_t(0.0078125);
+                uint li = 16u * lane + 8u + g;
+                [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+                    uvec2 x = lo_h[col * 64u + li];
+                    sh2[col] = fma(w0, unpackFloat2x16(x.x), sh2[col]);
+                    sh2[col] = fma(w1, unpackFloat2x16(x.y), sh2[col]);
+                }
+            }
+            float d1s = d1 * 128.0;
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d1s * (float(sh2[col].x) + float(sh2[col].y));
         }
-        [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d1 * s[col];
     }
 }
 
 void main() {
     uint t = gl_LocalInvocationIndex;
     uint R = p.rows_down;
-    [[unroll]] for (uint col = 0u; col < NCOL; col++) {
-        lo[col * 64u + (t >> 2)][t & 3u] = p.fin.v[col * 264u + t];
-        if (gl_WorkGroupID.x == 0u && t < R - 256u && uint64_t(p.inj_out) != 0ul)
-            p.inj_out.v[4u * col + t] = p.fin.v[col * 264u + 256u + t];
+    if (NCOL <= 4u) {
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+            lo[col * 64u + (t >> 2)][t & 3u] = p.fin.v[col * 264u + t];
+            if (gl_WorkGroupID.x == 0u && t < R - 256u && uint64_t(p.inj_out) != 0ul)
+                p.inj_out.v[4u * col + t] = p.fin.v[col * 264u + 256u + t];
+        }
+    } else {
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+            if (t < 64u) {
+                uint base = col * 264u + 4u * t;
+                vec4 v = vec4(p.fin.v[base], p.fin.v[base + 1u], p.fin.v[base + 2u], p.fin.v[base + 3u]);
+                lo_h[col * 64u + t] = pack_f16v4(v);
+            }
+            if (gl_WorkGroupID.x == 0u && t < R - 256u && uint64_t(p.inj_out) != 0ul)
+                p.inj_out.v[4u * col + t] = p.fin.v[col * 264u + 256u + t];
+        }
     }
 
     uint lane = t & 3u;
@@ -116,7 +167,11 @@ void main() {
                 vec4 wv = vec4(float(bitfieldExtract(qword, 0, 8)), float(bitfieldExtract(qword, 8, 8)),
                                float(bitfieldExtract(qword, 16, 8)), float(bitfieldExtract(qword, 24, 8)));
                 uint li = 16u * lane + g;
-                [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+                if (NCOL <= 4u) {
+                    [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+                } else {
+                    [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] = fma_f16v4(s[col], wv, lo_h[col * 64u + li]);
+                }
             }
             [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d0 * s[col];
         }
@@ -129,7 +184,11 @@ void main() {
                 vec4 wv = vec4(float(bitfieldExtract(qword, 0, 8)), float(bitfieldExtract(qword, 8, 8)),
                                float(bitfieldExtract(qword, 16, 8)), float(bitfieldExtract(qword, 24, 8)));
                 uint li = 16u * lane + 8u + g;
-                [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+                if (NCOL <= 4u) {
+                    [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
+                } else {
+                    [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] = fma_f16v4(s[col], wv, lo_h[col * 64u + li]);
+                }
             }
             [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d1 * s[col];
         }
@@ -140,14 +199,33 @@ void main() {
             if (lane == 0u) gs[col * 4u * POS + q] = a;
         }
         barrier();
-        if (t < 4u * POS * NCOL) {
-            float r = er;
-            if (comb) r += eo * g_comb;
-            p.res_out.v[8192u * ecol + ek] = r;
-            float xn = r * esc * egm;
-            float a = xn * (1.0 / (1.0 + exp(-gs[ecol * 4u * POS + es * POS + epos])));
-            float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
-            if (es == 0u) p.mixed.v[2048u * ecol + ei] = (((a + a1) + a2) + a3) / 4.0;
+        if (NCOL <= 4u) {
+            if (t < 4u * POS * NCOL) {
+                float r = er;
+                if (comb) r += eo * g_comb;
+                p.res_out.v[8192u * ecol + ek] = r;
+                float xn = r * esc * egm;
+                float a = xn * (1.0 / (1.0 + exp(-gs[ecol * 4u * POS + es * POS + epos])));
+                float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
+                if (es == 0u) p.mixed.v[2048u * ecol + ei] = (((a + a1) + a2) + a3) / 4.0;
+            }
+        } else {
+            for (uint eidx = t; eidx < 4u * POS * NCOL; eidx += 256u) {
+                uint lc = eidx / (4u * POS), lp = (eidx / 4u) % POS, ls = eidx & 3u;
+                uint li = i0 + lp, lk = 2048u * ls + li;
+                float lsc = p.fin.v[lc * 264u + 260u + ls];
+                float lr = p.res.v[8192u * lc + lk];
+                if (comb) {
+                    float lo_v = p.outv.v[2048u * lc + li];
+                    float linj = p.inj.v[4u * lc + ls];
+                    lr += lo_v * (2.0 * (1.0 / (1.0 + exp(-linj))));
+                }
+                p.res_out.v[8192u * lc + lk] = lr;
+                float xn = lr * lsc * p.gamma.v[lk];
+                float a = xn * (1.0 / (1.0 + exp(-gs[lc * 4u * POS + ls * POS + lp])));
+                float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
+                if (ls == 0u) p.mixed.v[2048u * lc + li] = (((a + a1) + a2) + a3) / 4.0;
+            }
         }
     } else {
         barrier();
@@ -170,14 +248,33 @@ void main() {
                 if (lane == 0u) gs[gbase + col * 4u * POS + q] = a;
             }
             barrier();
-            if (t < 4u * POS * NCOL) {
-                float r = er;
-                if (comb) r += eo * g_comb;
-                p.res_out.v[8192u * ecol + ek] = r;
-                float xn = r * esc * egm;
-                float a = xn * (1.0 / (1.0 + exp(-gs[gbase + ecol * 4u * POS + es * POS + epos])));
-                float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
-                if (es == 0u) p.mixed.v[2048u * ecol + ei] = (((a + a1) + a2) + a3) / 4.0;
+            if (NCOL <= 4u) {
+                if (t < 4u * POS * NCOL) {
+                    float r = er;
+                    if (comb) r += eo * g_comb;
+                    p.res_out.v[8192u * ecol + ek] = r;
+                    float xn = r * esc * egm;
+                    float a = xn * (1.0 / (1.0 + exp(-gs[gbase + ecol * 4u * POS + es * POS + epos])));
+                    float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
+                    if (es == 0u) p.mixed.v[2048u * ecol + ei] = (((a + a1) + a2) + a3) / 4.0;
+                }
+            } else {
+                for (uint eidx = t; eidx < 4u * POS * NCOL; eidx += 256u) {
+                    uint lc = eidx / (4u * POS), lp = (eidx / 4u) % POS, ls = eidx & 3u;
+                    uint li = i0 + lp, lk = 2048u * ls + li;
+                    float lsc = p.fin.v[lc * 264u + 260u + ls];
+                    float lr = p.res.v[8192u * lc + lk];
+                    if (comb) {
+                        float lo_v = p.outv.v[2048u * lc + li];
+                        float linj = p.inj.v[4u * lc + ls];
+                        lr += lo_v * (2.0 * (1.0 / (1.0 + exp(-linj))));
+                    }
+                    p.res_out.v[8192u * lc + lk] = lr;
+                    float xn = lr * lsc * p.gamma.v[lk];
+                    float a = xn * (1.0 / (1.0 + exp(-gs[gbase + lc * 4u * POS + ls * POS + lp])));
+                    float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
+                    if (ls == 0u) p.mixed.v[2048u * lc + li] = (((a + a1) + a2) + a3) / 4.0;
+                }
             }
         }
     }

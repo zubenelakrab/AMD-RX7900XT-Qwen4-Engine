@@ -186,8 +186,7 @@ impl AttnKernels {
             scale: 1.0 / (128f32).sqrt(),
             stride: blocks,
         };
-        if win {
-            assert!((1..=4).contains(&cols), "attn_score_win: 1..=4 columns");
+        if win && cols <= 4 {
             let k = &self.score_win[cols as usize - 1];
             r.dispatch(k, [scan.div_ceil(64), 1, 1], &args);
         } else {

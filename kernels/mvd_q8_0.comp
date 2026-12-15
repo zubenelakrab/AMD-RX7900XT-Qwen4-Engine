@@ -33,8 +33,12 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV
 #include "rows_q8_0.glsl"
 void main() {
     uint bk = gl_LocalInvocationIndex & 127u;
-    [[unroll]] for (uint c = 0u; c < NCOL; c++)
-        [[unroll]] for (uint g = 0u; g < 8u; g++)
-            xr[c][g] = XV4(p.x + uint64_t(4u * c * p.x_col)).v[8u * bk + g];
+    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+            vec4 xv = XV4(p.x + uint64_t(4u * c * p.x_col)).v[8u * bk + g];
+            if (NCOL <= 4u) xr[c][g] = xv;
+            else xh[c][g] = pack_f16v4(xv);
+        }
+    }
     rows_walk();
 }

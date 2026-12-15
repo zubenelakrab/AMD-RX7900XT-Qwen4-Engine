@@ -60,8 +60,8 @@ pub(crate) struct MixWinArgs {
 }
 unsafe impl Args for MixWinArgs {}
 
-/// Bytes of the PLE window store: the conv inputs of the last verify window, f32[4][8192].
-pub const STORE_BYTES: u64 = 4 * 8192 * 4;
+/// Bytes of the PLE window store: the conv inputs of the last verify window, f32[MAX_COLS][8192].
+pub const STORE_BYTES: u64 = crate::decode::MAX_COLS as u64 * 8192 * 4;
 
 /// Device addresses of the token embedding and the layer-1 PLE weights.
 #[derive(Clone, Copy, Debug)]

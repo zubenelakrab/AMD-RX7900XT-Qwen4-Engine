@@ -60,8 +60,11 @@ void main() {
         q1 = U32V4A2(ra0 + 18ul).v[0];
     }
 
-    // 2. Compute activations xr[NCOL][8] and stream sums of squares (gg[8] dies before row 1..nr loads).
-    vec4 gg[8], xr[NCOL][8];
+    // 2. Compute activations xr[NCOL][8] (or packed uvec2 f16x4 for NCOL > 4) and stream sums of squares.
+    const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+    const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
+    vec4 gg[8], xr[NCOL_F32][8];
+    uvec2 xh[NCOL_F16][8];
     float ssw[NCOL];
     [[unroll]] for (uint j = 0u; j < 8u; j++) gg[j] = p.gamma.v[8u * t + j];
     if (comb) {
@@ -79,8 +82,13 @@ void main() {
                 ra = ra + oa * g;
                 rb = rb + ob * g;
                 ss += dot(ra, ra) + dot(rb, rb);
-                xr[col][j]      = ra * gg[j];
-                xr[col][j + 1u] = rb * gg[j + 1u];
+                if (NCOL <= 4u) {
+                    xr[col][j]      = ra * gg[j];
+                    xr[col][j + 1u] = rb * gg[j + 1u];
+                } else {
+                    xh[col][j]      = pack_f16v4(ra * gg[j]);
+                    xh[col][j + 1u] = pack_f16v4(rb * gg[j + 1u]);
+                }
             }
             ssw[col] = subgroupAdd(ss);
         }
@@ -91,7 +99,8 @@ void main() {
                 uint k4 = 8u * t + j;
                 vec4 r = p.res.v[2048u * col + k4];
                 ss += dot(r, r);
-                xr[col][j] = r * gg[j];
+                if (NCOL <= 4u) xr[col][j] = r * gg[j];
+                else xh[col][j] = pack_f16v4(r * gg[j]);
             }
             ssw[col] = subgroupAdd(ss);
         }
@@ -112,12 +121,27 @@ void main() {
         }
         uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
         float sm[NCOL];
-        [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] = 0.0;
-        [[unroll]] for (uint j = 0u; j < 8u; j++) {
-            int qw = int(qd[j]);
-            vec4 wv = vec4(float(bitfieldExtract(qw, 0, 8)), float(bitfieldExtract(qw, 8, 8)),
-                           float(bitfieldExtract(qw, 16, 8)), float(bitfieldExtract(qw, 24, 8)));
-            [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] += dot(wv, xr[col][j]);
+        if (NCOL <= 4u) {
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                int qw = int(qd[j]);
+                vec4 wv = vec4(float(bitfieldExtract(qw, 0, 8)), float(bitfieldExtract(qw, 8, 8)),
+                               float(bitfieldExtract(qw, 16, 8)), float(bitfieldExtract(qw, 24, 8)));
+                [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] += dot(wv, xr[col][j]);
+            }
+        } else {
+            f16vec2 sh2[NCOL];
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) sh2[col] = f16vec2(0.0);
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                int qw = int(qd[j]);
+                f16vec2 w0 = f16vec2(float16_t(bitfieldExtract(qw, 0, 8)), float16_t(bitfieldExtract(qw, 8, 8))) * float16_t(0.0078125);
+                f16vec2 w1 = f16vec2(float16_t(bitfieldExtract(qw, 16, 8)), float16_t(bitfieldExtract(qw, 24, 8))) * float16_t(0.0078125);
+                [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+                    sh2[col] = fma(w0, unpackFloat2x16(xh[col][j].x), sh2[col]);
+                    sh2[col] = fma(w1, unpackFloat2x16(xh[col][j].y), sh2[col]);
+                }
+            }
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] = (float(sh2[col].x) + float(sh2[col].y)) * 128.0;
         }
         [[unroll]] for (uint col = 0u; col < NCOL; col++) {
             float a = d * sm[col];

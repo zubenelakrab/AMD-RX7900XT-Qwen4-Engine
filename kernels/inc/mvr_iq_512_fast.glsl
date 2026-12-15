@@ -114,7 +114,7 @@ void walk2(uint e, uint s0, uint s1) {
 void main() {
     uint bslot = gl_WorkGroupID.y;
     uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
-    uint slots[4];
+    uint slots[12];
     uint hits = collect_slots(bslot, e, slots);
     if (hits == 0u) return;
 
@@ -126,9 +126,8 @@ void main() {
         walk1(e, slots[0]);
         return;
     }
-    walk2(e, slots[0], slots[1]);
-    if (NCOL >= 3u && hits >= 3u) {
-        if (NCOL >= 4u && hits >= 4u) walk2(e, slots[2], slots[3]);
-        else walk1(e, slots[2]);
+    for (uint hi = 0u; hi < hits; hi += 2u) {
+        if (hi + 1u < hits) walk2(e, slots[hi], slots[hi + 1u]);
+        else walk1(e, slots[hi]);
     }
 }

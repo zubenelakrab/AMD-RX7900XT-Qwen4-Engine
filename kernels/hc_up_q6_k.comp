@@ -99,7 +99,7 @@ void main() {
     }
     // the residual with the combine folded in (same terms as the first form's epilogue)
     float xn = 0.0;
-    if (t < 4u * POS * NCOL) {
+    if (NCOL <= 4u && t < 4u * POS * NCOL) {
         float r = er;
         if (comb) r += eo * (2.0 * (1.0 / (1.0 + exp(-einj))));
         p.res_out.v[8192u * ecol + ek] = r;
@@ -112,10 +112,28 @@ void main() {
     barrier();
     // epilogue: one lane per (column, position, stream): t = 64 col + 4 pos + s. The four streams of a
     // position sit in one quad; lane s = 0 adds them in stream order.
-    if (t < 4u * POS * NCOL) {
-        float a = xn * (1.0 / (1.0 + exp(-gs[ecol * 4u * POS + es * POS + epos])));
-        float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
-        if (es == 0u) p.mixed.v[2048u * ecol + ei] = (((a + a1) + a2) + a3) / 4.0;
+    if (NCOL <= 4u) {
+        if (t < 4u * POS * NCOL) {
+            float a = xn * (1.0 / (1.0 + exp(-gs[ecol * 4u * POS + es * POS + epos])));
+            float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
+            if (es == 0u) p.mixed.v[2048u * ecol + ei] = (((a + a1) + a2) + a3) / 4.0;
+        }
+    } else {
+        for (uint eidx = t; eidx < 4u * POS * NCOL; eidx += 256u) {
+            uint lc = eidx / (4u * POS), lp = (eidx / 4u) % POS, ls = eidx & 3u;
+            uint li = i0 + lp, lk = 2048u * ls + li;
+            float lr = p.res.v[8192u * lc + lk];
+            if (comb) {
+                float lo_v = p.outv.v[2048u * lc + li];
+                float linj = p.inj.v[4u * lc + ls];
+                lr += lo_v * (2.0 * (1.0 / (1.0 + exp(-linj))));
+            }
+            p.res_out.v[8192u * lc + lk] = lr;
+            float lxn = lr * p.fin.v[lc * 264u + 260u + ls] * p.gamma.v[lk];
+            float a = lxn * (1.0 / (1.0 + exp(-gs[lc * 4u * POS + ls * POS + lp])));
+            float a1 = subgroupShuffleXor(a, 1u), a2 = subgroupShuffleXor(a, 2u), a3 = subgroupShuffleXor(a, 3u);
+            if (ls == 0u) p.mixed.v[2048u * lc + li] = (((a + a1) + a2) + a3) / 4.0;
+        }
     }
     // workgroup 0 copies the inject logits (last: its wait for `fin` held up the weight loads at the start)
     [[unroll]] for (uint col = 0u; col < NCOL; col++)

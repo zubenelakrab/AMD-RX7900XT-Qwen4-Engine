@@ -104,8 +104,8 @@ impl<'g> Decoder<'g> {
     /// Drops every recorded command buffer and records the step again (after a switch changed).
     pub(super) fn rerecord_all(&mut self) -> Result<()> {
         self.cmd_mtp = None;
-        self.cmd_win = [None, None, None, None];
-        self.cmd_winq = [None, None, None, None];
+        self.cmd_win = [const { None }; MAX_COLS];
+        self.cmd_winq = [const { None }; MAX_COLS];
         self.elog_clear_cmds();
         self.cmd_draft.clear();
         self.rerecord()

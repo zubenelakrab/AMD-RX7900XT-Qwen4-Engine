@@ -232,9 +232,28 @@ impl AttnKernels {
         step: u64,
         x: u64,
     ) {
+        self.record_append_cols(r, mv, w, s, cache, eps, rope_base, step, x, 1)
+    }
+
+    /// Batched [`AttnKernels::record_append`] for `cols` consecutive catch-up cells starting at
+    /// `step word 0` (`x` is `[cols][2048]`, `s` holds `cols` copies back to back).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_append_cols(
+        &self,
+        r: &mut Recorder<'_>,
+        mv: &MatVec,
+        w: &AttnW,
+        s: &AttnScratch,
+        cache: &AttnCache,
+        eps: f32,
+        rope_base: f32,
+        step: u64,
+        x: u64,
+        cols: u32,
+    ) {
         // the same calls as the full path's, so the cells are bit-identical
         for (m, rows, y) in [(&w.k, 512, s.kf), (&w.v, 512, s.vf), (&w.ik, 128, s.ikf)] {
-            let b = crate::matvec::Batch::cols(1, 2048, rows);
+            let b = crate::matvec::Batch::cols(cols, 2048, rows);
             mv.record_batch(r, m.ty, m.addr, 2048, rows, x, y, &b);
         }
         r.barrier();
@@ -245,7 +264,7 @@ impl AttnKernels {
         );
         r.dispatch(
             self.prep_k(cache.q8),
-            [23, 1, 1],
+            [23, cols, 1],
             &PrepArgs {
                 step: step + STEP_POS,
                 qf: s.qf,

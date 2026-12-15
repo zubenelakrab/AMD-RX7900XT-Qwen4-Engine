@@ -66,6 +66,7 @@ void main() {
     uint row = gl_WorkGroupID.x * (WG / LPR) + gl_LocalInvocationIndex / LPR;
     uint b = gl_WorkGroupID.y;
     uint e = p.ids != 0ul ? U32Buf(p.ids).v[b] : b;
+    if (e == 0xffffffffu) return;
     uint col0 = UNROLL != 0u ? gl_WorkGroupID.z : 0u;
     x0 = p.x + uint64_t(4u * (b / max(p.x_div, 1u)) * p.x_stride) + uint64_t(4u * col0 * p.x_col);
     float acc[NCOL];

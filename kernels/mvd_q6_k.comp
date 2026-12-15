@@ -51,13 +51,23 @@ void main() {
     uint is = c4 >> 1;  // 0 for l0 in {0, 8}, 1 for l0 in {16, 24}; shared by both halves (l0, l0+4)
     uint e0 = (256u * sb + 128u * n + l0) >> 2;
 
-    // Load 8 vec4 activations (32 floats) per column ONCE into registers.
-    vec4 xr[NCOL][8];
+    // Load 8 vec4 activations (32 floats) per column ONCE into registers (f16 packed for NCOL > 4).
+    const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+    const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
+    vec4 xr[NCOL_F32][8];
+    uvec2 xh[NCOL_F16][8];
     [[unroll]] for (uint c = 0u; c < NCOL; c++) {
         XV4 xb = XV4(p.x + uint64_t(4u * c * p.x_col));
         [[unroll]] for (uint k = 0u; k < 4u; k++) {
-            xr[c][2u * k]      = xb.v[e0 + 8u * k];
-            xr[c][2u * k + 1u] = xb.v[e0 + 8u * k + 1u];
+            vec4 v0 = xb.v[e0 + 8u * k];
+            vec4 v1 = xb.v[e0 + 8u * k + 1u];
+            if (NCOL <= 4u) {
+                xr[c][2u * k]      = v0;
+                xr[c][2u * k + 1u] = v1;
+            } else {
+                xh[c][2u * k]      = pack_f16v4(v0);
+                xh[c][2u * k + 1u] = pack_f16v4(v1);
+            }
         }
     }
 
@@ -72,7 +82,7 @@ void main() {
 
     for (uint i = 0u; i < iters; i++) {
         uint row = r0 + stream + STREAMS * i;
-        precise float a[NCOL];
+        float a[NCOL];
         [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
         if (row < rend) {
             uint64_t ra = wa + uint64_t(row) * uint64_t(p.row_bytes);
@@ -83,25 +93,49 @@ void main() {
             float d = unpackHalf2x16(uint(W16(ra + 208u).v[0])).x;
 
             uint scw[2] = uint[2](sc.x, sc.y);
-            precise float r[NCOL];
-            [[unroll]] for (uint c = 0u; c < NCOL; c++) r[c] = 0.0;
+            if (NCOL <= 4u) {
+                precise float r[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) r[c] = 0.0;
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uint sidx = is + 2u * k;
+                    float s = float(bitfieldExtract(int(scw[sidx >> 2]), int(8u * (sidx & 3u)), 8));
+                    uvec2 ql = (k & 1u) == 0u ? qa : qb;
+                    uint sh = (k >> 1) * 4u;
+                    uint qsh = 2u * k;
 
-            [[unroll]] for (uint k = 0u; k < 4u; k++) {
-                uint sidx = is + 2u * k;
-                float s = float(bitfieldExtract(int(scw[sidx >> 2]), int(8u * (sidx & 3u)), 8));
-                uvec2 ql = (k & 1u) == 0u ? qa : qb;
-                uint sh = (k >> 1) * 4u;
-                uint qsh = 2u * k;
-
-                uint p0 = ((ql.x >> sh) & 0x0F0F0F0Fu) | (((qh.x >> qsh) & 0x03030303u) << 4);
-                uint p1 = ((ql.y >> sh) & 0x0F0F0F0Fu) | (((qh.y >> qsh) & 0x03030303u) << 4);
-                vec4 q0 = vec4(p0 & 255u, (p0 >> 8) & 255u, (p0 >> 16) & 255u, p0 >> 24) - 32.0;
-                vec4 q1 = vec4(p1 & 255u, (p1 >> 8) & 255u, (p1 >> 16) & 255u, p1 >> 24) - 32.0;
-                [[unroll]] for (uint c = 0u; c < NCOL; c++) {
-                    r[c] += s * (dot(q0, xr[c][2u * k]) + dot(q1, xr[c][2u * k + 1u]));
+                    uint p0 = ((ql.x >> sh) & 0x0F0F0F0Fu) | (((qh.x >> qsh) & 0x03030303u) << 4);
+                    uint p1 = ((ql.y >> sh) & 0x0F0F0F0Fu) | (((qh.y >> qsh) & 0x03030303u) << 4);
+                    vec4 q0 = vec4(p0 & 255u, (p0 >> 8) & 255u, (p0 >> 16) & 255u, p0 >> 24) - 32.0;
+                    vec4 q1 = vec4(p1 & 255u, (p1 >> 8) & 255u, (p1 >> 16) & 255u, p1 >> 24) - 32.0;
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                        r[c] += s * (dot(q0, xr[c][2u * k]) + dot(q1, xr[c][2u * k + 1u]));
+                    }
                 }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * r[c];
+            } else {
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uint sidx = is + 2u * k;
+                    float s = float(bitfieldExtract(int(scw[sidx >> 2]), int(8u * (sidx & 3u)), 8)) * 32.0;
+                    uvec2 ql = (k & 1u) == 0u ? qa : qb;
+                    uint sh = (k >> 1) * 4u;
+                    uint qsh = 2u * k;
+
+                    uint p0 = ((ql.x >> sh) & 0x0F0F0F0Fu) | (((qh.x >> qsh) & 0x03030303u) << 4);
+                    uint p1 = ((ql.y >> sh) & 0x0F0F0F0Fu) | (((qh.y >> qsh) & 0x03030303u) << 4);
+                    f16vec2 q0a = (f16vec2(float16_t(p0 & 255u), float16_t((p0 >> 8) & 255u)) - float16_t(32.0)) * float16_t(0.03125);
+                    f16vec2 q0b = (f16vec2(float16_t((p0 >> 16) & 255u), float16_t(p0 >> 24)) - float16_t(32.0)) * float16_t(0.03125);
+                    f16vec2 q1a = (f16vec2(float16_t(p1 & 255u), float16_t((p1 >> 8) & 255u)) - float16_t(32.0)) * float16_t(0.03125);
+                    f16vec2 q1b = (f16vec2(float16_t((p1 >> 16) & 255u), float16_t(p1 >> 24)) - float16_t(32.0)) * float16_t(0.03125);
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                        f16vec2 t2 = q0a * unpackFloat2x16(xh[c][2u * k].x);
+                        t2 = fma(q0b, unpackFloat2x16(xh[c][2u * k].y), t2);
+                        t2 = fma(q1a, unpackFloat2x16(xh[c][2u * k + 1u].x), t2);
+                        t2 = fma(q1b, unpackFloat2x16(xh[c][2u * k + 1u].y), t2);
+                        a[c] = fma(s, float(t2.x) + float(t2.y), a[c]);
+                    }
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * a[c];
             }
-            [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * r[c];
         }
         [[unroll]] for (uint c = 0u; c < NCOL; c++) {
             float v = a[c];

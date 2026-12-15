@@ -19,7 +19,10 @@
 // (the window is bit-identical to plain steps; see mvr_q4_k.comp for what contraction did there).
 #define RPG_MAX 64u
 shared float pw[NCOL * RPG_MAX * 4];
-vec4 xr[NCOL][8];
+const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
+vec4 xr[NCOL_F32][8];
+uvec2 xh[NCOL_F16][8];
 void rows_walk() {
     uint t = gl_LocalInvocationIndex, bk = t & 127u, stream = t >> 7, streams = WG / 128u;
     uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
@@ -35,7 +38,7 @@ void rows_walk() {
 #endif
     for (uint i = 0u; i < iters; i++) {
         uint slot = stream + streams * i, row = r0 + slot;
-        precise float a[NCOL];
+        float a[NCOL];
         [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
         if (row < rend) {                             // uniform per wave
             uint64_t ra = wa + uint64_t(row) * uint64_t(p.row_bytes);
@@ -47,20 +50,35 @@ void rows_walk() {
             uint u[9] = uint[9](u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w, W32(ra).v[8]);
             float d = unpackHalf2x16(odd ? u[0] >> 16 : u[0]).x;
 #endif
-            precise float s[NCOL];
-            [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = 0.0;
-            [[unroll]] for (uint g = 0u; g < 8u; g++) {
-                // four signed quants, one per byte
+            if (NCOL <= 4u) {
+                precise float s[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = 0.0;
+                [[unroll]] for (uint g = 0u; g < 8u; g++) {
 #ifdef Q8_RP
-                int q = int(u[g]);
+                    int q = int(u[g]);
 #else
-                int q = int(odd ? u[g + 1u] : (u[g] >> 16) | (u[g + 1u] << 16));
+                    int q = int(odd ? u[g + 1u] : (u[g] >> 16) | (u[g + 1u] << 16));
 #endif
-                vec4 wv = vec4(bitfieldExtract(q, 0, 8), bitfieldExtract(q, 8, 8),
-                               bitfieldExtract(q, 16, 8), bitfieldExtract(q, 24, 8));
-                [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] += dot(wv, xr[c][g]);
+                    vec4 wv = vec4(bitfieldExtract(q, 0, 8), bitfieldExtract(q, 8, 8),
+                                   bitfieldExtract(q, 16, 8), bitfieldExtract(q, 24, 8));
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] += dot(wv, xr[c][g]);
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * s[c];
+            } else {
+                float s[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = 0.0;
+                [[unroll]] for (uint g = 0u; g < 8u; g++) {
+#ifdef Q8_RP
+                    int q = int(u[g]);
+#else
+                    int q = int(odd ? u[g + 1u] : (u[g] >> 16) | (u[g + 1u] << 16));
+#endif
+                    vec4 wv = vec4(bitfieldExtract(q, 0, 8), bitfieldExtract(q, 8, 8),
+                                   bitfieldExtract(q, 16, 8), bitfieldExtract(q, 24, 8));
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = fma_f16v4(s[c], wv, xh[c][g]);
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * s[c];
             }
-            [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * s[c];
         }
         [[unroll]] for (uint c = 0u; c < NCOL; c++) {
             float v = a[c];

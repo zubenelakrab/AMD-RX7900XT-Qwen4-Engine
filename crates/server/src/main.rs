@@ -138,19 +138,19 @@ fn main() {
         "f16" => false,
         o => die(format!("--kv {o}: q8 or f16")),
     };
+    let max_spec = engine::decode::MAX_COLS - 1;
     let n: usize = match parsed("--spec", "2").parse() {
-        Ok(d) if d <= 3 => d,
-        _ => die("--spec: 0 to 3".into()),
+        Ok(d) if d <= max_spec => d,
+        _ => die(format!("--spec: 0 to {max_spec}")),
     };
-    // margins: two gate depth 2 (default 0.5,1), three gate depth 3 (TODO S2); a count that does not
-    // match the depth is ignored
+    // margins: N thresholds gate N drafts; a count that does not match the depth is ignored
     let mut margins = if n == 2 { opt.depth.margins() } else { None };
     if a.iter().any(|x| x == "--no-margins") {
         margins = None;
     } else if let Some(m) = arg("--margins") {
         let v: Vec<f32> = m.split(',').filter_map(|x| x.parse().ok()).collect();
-        if !(2..=3).contains(&v.len()) {
-            die(format!("--margins {m}: two or three numbers, e.g. 0.5,1"));
+        if !(2..=max_spec).contains(&v.len()) {
+            die(format!("--margins {m}: 2 to {max_spec} numbers, e.g. 0.5,1"));
         }
         margins = Some(v);
     }

@@ -36,10 +36,17 @@ void main() {
     uint stream = t >> 6;
     uint wave = t >> 5;
 
-    vec4 xr[NCOL][8];
+    const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+    const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
+    vec4 xr[NCOL_F32][8];
+    uvec2 xh[NCOL_F16][8];
     [[unroll]] for (uint c = 0u; c < NCOL; c++) {
         XV4 xb = XV4(p.x + uint64_t(4u * c * p.x_col));
-        [[unroll]] for (uint g = 0u; g < 8u; g++) xr[c][g] = xb.v[8u * sbk + g];
+        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+            vec4 xv = xb.v[8u * sbk + g];
+            if (NCOL <= 4u) xr[c][g] = xv;
+            else xh[c][g] = pack_f16v4(xv);
+        }
     }
 
     uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
@@ -49,20 +56,39 @@ void main() {
 
     for (uint i = 0u; i < iters; i++) {
         uint row = r0 + stream + 4u * i;
-        precise float a[NCOL];
+        float a[NCOL];
         [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
         if (row < rend) {
             W128 wb = W128(wa + uint64_t(row) * uint64_t(p.row_bytes));
             uvec4 q[4] = uvec4[4](wb.v[0], wb.v[1], wb.v[2], wb.v[3]);
-            [[unroll]] for (uint u = 0u; u < 4u; u++) {
-                uvec4 qu = q[u];
-                vec4 w0 = vec4(uintBitsToFloat(qu.x << 16), uintBitsToFloat(qu.x & 0xFFFF0000u),
-                               uintBitsToFloat(qu.y << 16), uintBitsToFloat(qu.y & 0xFFFF0000u));
-                vec4 w1 = vec4(uintBitsToFloat(qu.z << 16), uintBitsToFloat(qu.z & 0xFFFF0000u),
-                               uintBitsToFloat(qu.w << 16), uintBitsToFloat(qu.w & 0xFFFF0000u));
-                [[unroll]] for (uint c = 0u; c < NCOL; c++) {
-                    a[c] += dot(w0, xr[c][2u * u]) + dot(w1, xr[c][2u * u + 1u]);
+            if (NCOL <= 4u) {
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    uvec4 qu = q[u];
+                    vec4 w0 = vec4(uintBitsToFloat(qu.x << 16), uintBitsToFloat(qu.x & 0xFFFF0000u),
+                                   uintBitsToFloat(qu.y << 16), uintBitsToFloat(qu.y & 0xFFFF0000u));
+                    vec4 w1 = vec4(uintBitsToFloat(qu.z << 16), uintBitsToFloat(qu.z & 0xFFFF0000u),
+                                   uintBitsToFloat(qu.w << 16), uintBitsToFloat(qu.w & 0xFFFF0000u));
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                        a[c] += dot(w0, xr[c][2u * u]) + dot(w1, xr[c][2u * u + 1u]);
+                    }
                 }
+            } else {
+                f16vec2 sh2[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) sh2[c] = f16vec2(0.0);
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    uvec4 qu = q[u];
+                    f16vec2 w0a = f16vec2(uintBitsToFloat(qu.x << 16), uintBitsToFloat(qu.x & 0xFFFF0000u));
+                    f16vec2 w0b = f16vec2(uintBitsToFloat(qu.y << 16), uintBitsToFloat(qu.y & 0xFFFF0000u));
+                    f16vec2 w1a = f16vec2(uintBitsToFloat(qu.z << 16), uintBitsToFloat(qu.z & 0xFFFF0000u));
+                    f16vec2 w1b = f16vec2(uintBitsToFloat(qu.w << 16), uintBitsToFloat(qu.w & 0xFFFF0000u));
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                        sh2[c] = fma(w0a, unpackFloat2x16(xh[c][2u * u].x), sh2[c]);
+                        sh2[c] = fma(w0b, unpackFloat2x16(xh[c][2u * u].y), sh2[c]);
+                        sh2[c] = fma(w1a, unpackFloat2x16(xh[c][2u * u + 1u].x), sh2[c]);
+                        sh2[c] = fma(w1b, unpackFloat2x16(xh[c][2u * u + 1u].y), sh2[c]);
+                    }
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = float(sh2[c].x) + float(sh2[c].y);
             }
         }
         [[unroll]] for (uint c = 0u; c < NCOL; c++) {

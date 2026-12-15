@@ -76,7 +76,7 @@ impl<'g> Decoder<'g> {
                     buf: self.gpu.buffer(Heap::Host, LOG_BYTES)?,
                     every,
                     n: 0,
-                    cmd: [None, None, None, None],
+                    cmd: [const { None }; MAX_COLS],
                     last: None,
                 })
             }
@@ -164,7 +164,7 @@ impl<'g> Decoder<'g> {
     /// Drops the logging commands (re-recorded on next use).
     pub(super) fn elog_clear_cmds(&mut self) {
         if let Some(l) = self.elog.as_mut() {
-            l.cmd = [None, None, None, None];
+            l.cmd = [const { None }; MAX_COLS];
         }
     }
 

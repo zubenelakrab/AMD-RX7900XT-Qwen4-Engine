@@ -19,14 +19,14 @@ layout(push_constant, scalar) uniform P {
 } p;
 #include "mtp_input.glsl"
 void main() {
-    uint s = gl_WorkGroupID.x, t = gl_LocalInvocationIndex;
-    uint64_t row = uint64_t(p.emb) + uint64_t(p.tok.v[0]) * (EMB_BF16 != 0u ? 4096ul : 1408ul);
+    uint s = gl_WorkGroupID.x, c = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
+    uint64_t row = uint64_t(p.emb) + uint64_t(p.tok.v[c]) * (EMB_BF16 != 0u ? 4096ul : 1408ul);
     float e[8], hv[8];
     float se = 0.0, sh = 0.0;
     [[unroll]] for (uint j = 0u; j < 8u; j++) {
         uint i = t + 256u * j;
         e[j] = EMB_BF16 != 0u ? bf16_elem(row, i) : q5k(row, i);
-        hv[j] = p.h.v[2048u * s + i];
+        hv[j] = p.h.v[8192u * c + 2048u * s + i];
         se += e[j] * e[j];
         sh += hv[j] * hv[j];
     }
@@ -34,7 +34,7 @@ void main() {
     float rh = 1.0 / sqrt(wg_sum(sh) / 2048.0 + p.eps);
     [[unroll]] for (uint j = 0u; j < 8u; j++) {
         uint i = t + 256u * j;
-        p.cat.v[4096u * s + i] = e[j] * re * p.enorm.v[i];
-        p.cat.v[4096u * s + 2048u + i] = hv[j] * rh * p.hnorm.v[2048u * s + i];
+        p.cat.v[16384u * c + 4096u * s + i] = e[j] * re * p.enorm.v[i];
+        p.cat.v[16384u * c + 4096u * s + 2048u + i] = hv[j] * rh * p.hnorm.v[2048u * s + i];
     }
 }

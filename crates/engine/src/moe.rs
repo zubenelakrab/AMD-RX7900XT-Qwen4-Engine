@@ -252,7 +252,7 @@ impl MoeKernels {
         routed: bool,
         shared: bool,
     ) {
-        assert!((1..=4).contains(&cols), "1..=4 columns");
+        assert!((1..=crate::decode::MAX_COLS as u32).contains(&cols), "1..=MAX_COLS columns");
         // dense mat-vec for all columns: inputs k floats apart, outputs `rows` floats apart
         let one = |r: &mut Recorder<'_>, m: &Mat, k: u64, rows: u32, x: u64, y: u64| {
             mv.record_batch(

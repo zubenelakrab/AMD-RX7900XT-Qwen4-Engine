@@ -100,7 +100,11 @@ pub struct GdnStore {
 }
 
 impl GdnStore {
-    pub const BYTES: [u64; 3] = [4 * 8192 * 4, 4 * 8192 * 4, 4 * 64 * 4];
+    pub const BYTES: [u64; 3] = [
+        crate::decode::MAX_COLS as u64 * 8192 * 4,
+        crate::decode::MAX_COLS as u64 * 8192 * 4,
+        crate::decode::MAX_COLS as u64 * 64 * 4,
+    ];
 }
 
 /// Step-buffer word that holds the number of columns of the previous window to commit.

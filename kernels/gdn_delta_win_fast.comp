@@ -29,8 +29,9 @@ void gate(F32Buf ba, uint col, uint j, out float beta, out float decay) {
 }
 void main() {
     uint j = gl_WorkGroupID.y, h = j % 16u, lane = gl_SubgroupInvocationID;
-    uint n = min(p.step.v[2], 4u);
-    uint r0 = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u;
+    uint wave = gl_SubgroupID;
+    uint n = min(p.step.v[2], 12u);
+    uint r0 = gl_WorkGroupID.x * 16u + wave * 4u;
 
     // Issue all 4 state row loads up front in parallel!
     vec4 sr[4];
@@ -39,36 +40,40 @@ void main() {
         sr[rr] = p.s.v[idx];
     }
 
-    float beta_c[4], decay_c[4], beta_n[4], decay_n[4];
-    vec4 k_c[4], k_n[4], q_n[4];
+    // Zero LDS (maximizes occupancy on 84 CUs!): cache small per-column gates in scalar/VGPR arrays,
+    // and stream k/q from L1/L2 cache (only 384 KB across all 12 cols, 100% cache-resident!).
+    float bc[12], dc[12], bn[12], dn[12];
     for (uint i = 0u; i < n; i++) {
-        gate(p.st_ba, i, j, beta_c[i], decay_c[i]);
-        k_c[i] = p.st_qkv.v[2048u * i + 512u + h * 32u + lane];
+        gate(p.st_ba, i, j, bc[i], dc[i]);
     }
     for (uint i = 0u; i < p.cols; i++) {
-        gate(p.ba, i, j, beta_n[i], decay_n[i]);
-        q_n[i] = p.qkv.v[2048u * i + h * 32u + lane];
-        k_n[i] = p.qkv.v[2048u * i + 512u + h * 32u + lane];
+        gate(p.ba, i, j, bn[i], dn[i]);
     }
+
     F32Buf vc = F32Buf(uint64_t(p.st_qkv) + 4096u * 4u);
     F32Buf vn = F32Buf(uint64_t(p.qkv) + 4096u * 4u);
+    uint qoff = h * 32u + lane;
+    uint koff = 512u + qoff;
 
     [[unroll]] for (uint rr = 0u; rr < 4u; rr++) {
         uint r = r0 + rr;
         vec4 s = sr[rr];
         for (uint i = 0u; i < n; i++) {
-            s = s * decay_c[i];
-            float kv = subgroupAdd(dot(s, k_c[i]));
-            float d = (vc.v[8192u * i + j * 128u + r] - kv) * beta_c[i];
-            s += k_c[i] * d;
+            vec4 kc = p.st_qkv.v[2048u * i + koff];
+            s = s * dc[i];
+            float kv = subgroupAdd(dot(s, kc));
+            float d = (vc.v[8192u * i + j * 128u + r] - kv) * bc[i];
+            s += kc * d;
         }
         if (n > 0u) p.s.v[(j * 128u + r) * 32u + lane] = s;
         for (uint i = 0u; i < p.cols; i++) {
-            s = s * decay_n[i];
-            float kv = subgroupAdd(dot(s, k_n[i]));
-            float d = (vn.v[8192u * i + j * 128u + r] - kv) * beta_n[i];
-            s += k_n[i] * d;
-            float o = subgroupAdd(dot(s, q_n[i]));
+            vec4 kn = p.qkv.v[2048u * i + koff];
+            vec4 qn = p.qkv.v[2048u * i + qoff];
+            s = s * dn[i];
+            float kv = subgroupAdd(dot(s, kn));
+            float d = (vn.v[8192u * i + j * 128u + r] - kv) * bn[i];
+            s += kn * d;
+            float o = subgroupAdd(dot(s, qn));
             if (lane == 0u) p.o.v[4096u * i + j * 128u + r] = o * (1.0 / sqrt(128.0));
         }
     }

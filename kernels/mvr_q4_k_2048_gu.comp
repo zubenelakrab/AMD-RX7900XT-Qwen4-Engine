@@ -50,6 +50,7 @@ void main() {
     uint t = gl_LocalInvocationIndex;
     uint bslot = gl_WorkGroupID.y;
     uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
+    if (e == 0xffffffffu) return;
     uint sbk = t & 63u, stream = t >> 6, wave = t >> 5;
 
     vec4 xr[8];

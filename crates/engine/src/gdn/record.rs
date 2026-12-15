@@ -114,7 +114,7 @@ impl GdnKernels {
         cols: u32,
     ) {
         use crate::matvec::Batch;
-        assert!((1..=4).contains(&cols), "1..=4 columns");
+        assert!((1..=crate::decode::MAX_COLS as u32).contains(&cols), "1..=MAX_COLS columns");
         assert_eq!(state % 16, 0);
         let bt = |rows: u32, k: u32| Batch::cols(cols, k, rows);
         mv.record_batch(

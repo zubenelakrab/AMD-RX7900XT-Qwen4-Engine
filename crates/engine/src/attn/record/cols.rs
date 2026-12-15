@@ -45,7 +45,7 @@ impl AttnKernels {
         cols: u32,
     ) {
         use crate::matvec::Batch;
-        assert!((1..=4).contains(&cols), "1..=4 columns");
+        assert!((1..=crate::decode::MAX_COLS as u32).contains(&cols), "1..=MAX_COLS columns");
         assert_eq!(cache.ctx % 256, 0);
         assert_eq!(
             cache.spec_hot(),

@@ -309,7 +309,7 @@ impl MatVec {
             ..self.shapes
         };
         if let Some(d) = sh.dense_rows_kernel(ty, k, rows).filter(|_| {
-            self.dense_rows && bt.cols <= 4 && bt.slots == 1 && bt.ids == 0 && bt.expert_cols == 1
+            self.dense_rows && bt.cols <= 12 && bt.slots == 1 && bt.ids == 0 && bt.expert_cols == 1
         }) {
             // For NCOL==1 (draft/step), cap K=2048 dense RPG at 16 so draft stays fully occupancy-hidden
             // without losing the 84-CU exact multi-column RPG on verify windows (cols > 1).
@@ -359,8 +359,8 @@ impl MatVec {
         if let Some((name, spv, rpg, form)) =
             (sh.rows_kernel(ty, k, rows)).filter(|_| bt.cols == 1 && self.rows_kernels)
         {
-            // one 32-lane ballot over the 8 · cols slots (kernels/inc/expert_slots.glsl)
-            assert!((1..=4).contains(&bt.expert_cols));
+            // up to 128 slots across 1..=12 columns (kernels/inc/expert_slots.glsl)
+            assert!((1..=12).contains(&bt.expert_cols));
             assert!(bt.expert_cols == 1 || (bt.ids != 0 && bt.slots == 8 * bt.expert_cols));
             // without the dedup every slot is its own 1-column product
             let use_dedup = sh.dedup || (form == 3 && Self::iq_dedup_mode().1 && bt.ids != 0 && bt.expert_cols > 1);
@@ -488,7 +488,7 @@ impl MatVec {
         y: u64,
         cols: u32,
     ) -> bool {
-        if !Self::mvd_q8_gu_enabled() || !self.dense_rows || !(1..=4).contains(&cols) || rows < 64 {
+        if !Self::mvd_q8_gu_enabled() || !self.dense_rows || !(1..=12).contains(&cols) || rows < 64 {
             return false;
         }
         #[repr(C)]
@@ -581,8 +581,8 @@ impl MatVec {
             }
             _ => return false,
         };
-        let width = if bt.ids != 0 { bt.slots / 8 } else { bt.cols };
-        let dedup_gu = Self::iq_dedup_mode().0 && bt.ids != 0 && (2..=4).contains(&width) && bt.slots == 8 * width;
+        let width = if bt.ids != 0 { bt.expert_cols } else { bt.cols };
+        let dedup_gu = Self::iq_dedup_mode().0 && bt.ids != 0 && (2..=12).contains(&width) && bt.slots <= 128;
         let ncol = if dedup_gu { width } else { 1 };
         let wave = self.shapes.wave4.filter(|_| width == 4).unwrap_or(self.shapes.wave);
         let rpg = self.shapes.mvr_iq_rpg[0];

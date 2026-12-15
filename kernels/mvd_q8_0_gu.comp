@@ -24,32 +24,55 @@ layout(push_constant, scalar) uniform P {
 } p;
 shared float pwg[NCOL * ITER_MAX * 8];
 shared float pwu[NCOL * ITER_MAX * 8];
+const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
+vec4 xr[NCOL_F32][8];
+uvec2 xh[NCOL_F16][8];
 
-void eval_q8_raw(float d, uvec4 q0, uvec4 q1, vec4 xr[NCOL][8], out float out_a[NCOL]) {
+void eval_q8_raw(float d, uvec4 q0, uvec4 q1, out float out_a[NCOL]) {
     uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
-    precise float sm[NCOL];
-    [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] = 0.0;
-    [[unroll]] for (uint j = 0u; j < 8u; j++) {
-        int qw = int(qd[j]);
-        vec4 wv = vec4(
-            float(bitfieldExtract(qw, 0, 8)),
-            float(bitfieldExtract(qw, 8, 8)),
-            float(bitfieldExtract(qw, 16, 8)),
-            float(bitfieldExtract(qw, 24, 8))
-        );
-        [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] += dot(wv, xr[c][j]);
+    if (NCOL <= 4u) {
+        precise float sm[NCOL];
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            int qw = int(qd[j]);
+            vec4 wv = vec4(
+                float(bitfieldExtract(qw, 0, 8)),
+                float(bitfieldExtract(qw, 8, 8)),
+                float(bitfieldExtract(qw, 16, 8)),
+                float(bitfieldExtract(qw, 24, 8))
+            );
+            [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] += dot(wv, xr[c][j]);
+        }
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) out_a[c] = d * sm[c];
+    } else {
+        f16vec2 sh2[NCOL];
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) sh2[c] = f16vec2(0.0);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            int qw = int(qd[j]);
+            f16vec2 w0 = f16vec2(float16_t(bitfieldExtract(qw, 0, 8)), float16_t(bitfieldExtract(qw, 8, 8))) * float16_t(0.0078125);
+            f16vec2 w1 = f16vec2(float16_t(bitfieldExtract(qw, 16, 8)), float16_t(bitfieldExtract(qw, 24, 8))) * float16_t(0.0078125);
+            [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                sh2[c] = fma(w0, unpackFloat2x16(xh[c][j].x), sh2[c]);
+                sh2[c] = fma(w1, unpackFloat2x16(xh[c][j].y), sh2[c]);
+            }
+        }
+        float d128 = d * 128.0;
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) out_a[c] = d128 * (float(sh2[c].x) + float(sh2[c].y));
     }
-    [[unroll]] for (uint c = 0u; c < NCOL; c++) out_a[c] = d * sm[c];
 }
 
 void main() {
     uint t = gl_LocalInvocationIndex;
     uint sbk = t & 63u, stream = t >> 6, wave = t >> 5;
 
-    vec4 xr[NCOL][8];
     [[unroll]] for (uint c = 0u; c < NCOL; c++) {
         XV4 xb = XV4(p.x + uint64_t(4u * c * p.x_col));
-        [[unroll]] for (uint g = 0u; g < 8u; g++) xr[c][g] = xb.v[8u * sbk + g];
+        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+            vec4 xv = xb.v[8u * sbk + g];
+            if (NCOL <= 4u) xr[c][g] = xv;
+            else xh[c][g] = pack_f16v4(xv);
+        }
     }
 
     uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
@@ -72,8 +95,8 @@ void main() {
             float du  = unpackHalf2x16(uint(W16(rau).v[0])).x;
             uvec4 u0  = U32V4A2(rau + 2ul).v[0];
             uvec4 u1  = U32V4A2(rau + 18ul).v[0];
-            eval_q8_raw(dg, g0, g1, xr, ag);
-            eval_q8_raw(du, u0, u1, xr, au);
+            eval_q8_raw(dg, g0, g1, ag);
+            eval_q8_raw(du, u0, u1, au);
         } else {
             [[unroll]] for (uint c = 0u; c < NCOL; c++) { ag[c] = 0.0; au[c] = 0.0; }
         }

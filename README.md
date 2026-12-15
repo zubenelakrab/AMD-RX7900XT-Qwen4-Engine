@@ -33,6 +33,18 @@ Measured on Linux (Mesa RADV, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `engram-Q8_0` PL
 
 At `1K` context depth, 4-column round wall time drops by **`-3,015 µs` (`+36.3%` faster rounds)** with **120 fewer GPU dispatches per round**. Dense rows-walking projections sustain **762–798 GB/s** (`88–92%` of the 864 GB/s peak GDDR6 bandwidth at 1350 MHz MCLK).
 
+### Lossless `W4+W12` Hybrid Verification (`MAX_COLS = 12`, Same 265 W Power Cap)
+
+Extending the decode window to 12 columns (`MAX_COLS = 12`) with zero-spill `uvec2` packed-f16 / RDNA 3 `v_pk_fma_f16` dense kernels, zero-LDS `gdn_delta_win_fast`, and batched MTP catch-up keeps `--spec 3 --margins 0.5,1,2` (W4) on regular MTP rounds while verifying up to 11 suffix-matched tokens in a single window (`--suffix auto`, 100% lossless 8/8 MoE, full 248,320-token LM head):
+
+| Workload (`temperature=0`, `131072` ctx, 265 W) | Previous `W4` Fork (`50bd4eb`) | **Current `W4+W12` Lossless** | Delta | Parity |
+| --- | ---: | ---: | ---: | --- |
+| `code` (Python async rate limiter, thinking) | 296.7 tok/s | **335.3 tok/s** | **+13.0%** | 1-ULP FMA |
+| `es_nt` (Spanish Linux internals, non-thinking) | 242.0 tok/s | **239.9 tok/s** | -0.9% | 1-ULP FMA |
+| `edit_py_nt` (Python edit with suffix reuse) | 478.4 tok/s | **605.3 tok/s** | **+26.5%** | **Bit-exact** |
+| `big_edit_nt` (large refactor with suffix reuse) | 478.0 tok/s | **639.1 tok/s** | **+33.7%** | **Bit-exact** |
+| **9-task mixed suite mean (`265 W`)** | 367.9 tok/s | **398.4 tok/s** | **+8.3%** | Full 8/8 MoE, 248K vocab |
+
 ---
 
 ## Key Technical Optimizations for Radeon RX 7900 XT (84 CUs)
@@ -71,10 +83,11 @@ Upstream kernel grid parameters were tuned for the 96-CU RX 7900 XTX (`192 WGs =
 - **`kernels/moe_route_fast.comp`**: Wave32 per-wave top-8 extraction + online-rescaled softmax in **1 workgroup barrier** (down from 37), with fused `sh_gate_inp` (`1×2048` F32) eliminating **40 `mv_f32` dispatches**.
 - **`kernels/moe_combine_fast.comp`**: 128-bit `vec4` loads/stores in 64 workgroups (1 wave on 84 CUs).
 
-### 6. GDN Delta Rule, Sparse Attention & MTP Draft
-- **`kernels/gdn_delta_win_fast.comp`**: `[8, 32, 1]` = 256 WGs (3.05 waves on 84 CUs) + 4-row `vec4` parallel preload (`407 → 257 µs`, `-37%`).
+### 6. GDN Delta Rule, Sparse Attention, `W12` Zero-Spill Dense Kernels & Batched MTP
+- **`MAX_COLS = 12` zero-spill `uvec2` / `v_pk_fma_f16` dense & mixer kernels (`mvd_*`, `hc_up_*`, `hc_down_*`, `mvr_*`)**: Packing per-column activations into `uvec2` (`packHalf2x16` / `unpackFloat2x16`) and using native RDNA 3 `v_pk_fma_f16` eliminates ACO VGPR spills across `NCOL = 1..12` (0 spills up to 12 columns), enabling 11-token lossless suffix verification windows (`+31 MiB` scratch) without penalizing 1..4-column MTP rounds.
+- **`kernels/gdn_delta_win_fast.comp`**: `[8, 32, 1]` = 256 WGs (3.05 waves on 84 CUs) + zero-LDS L1/L2 streaming across 1..12 columns (avoids the 18.4 KB LDS occupancy drop at `W8`/`W12`, `-218 µs` at `W8`, `-177 µs` at `W12`).
 - **`kernels/attn_sparse.comp`**: 128-bit `W32V4` Phase-1 key/scale loads + 64-bit `W32V2` Phase-3 value loads + `ATTN_SPARSE_AHEAD=4` (`-40 µs` at 1K, `-44 µs` at 16K).
-- **MTP Draft**: `blk.40.nextn.eh_proj` dispatched via `Batch::cols(4, 4096, 2048)` (single weight read via `mvd_q4_k`) + fused `kernels/mvr_q4_k_2048_gu.comp` (`W4 draft` `1,082 → 871 µs`).
+- **Batched MTP Catch-Up & Draft**: When `n_catch >= 2` accepted columns catch up into `blk.40` (MTP), `mtp_in`, `eh_proj`, `hc_attn`, and `attn_append` execute in a single batched multi-column pass (`Batch::cols`) rather than sequential 1-column dispatches, paired with fused `kernels/mvr_q4_k_2048_gu.comp`.
 
 ### 7. Runtime Stability
 - Ported upstream Issue #13 matvec router parity fix.
@@ -138,8 +151,10 @@ target/release/amd-engine-server \
   --host 127.0.0.1 --port 8090 \
   --ctx 131072 --kv q8 \
   --spec 3 --margins 0.5,1,2 \
-  --suffix hybrid:12 --draft-vocab q4x-pl --prefill f16
+  --suffix auto --draft-vocab q4x-pl --prefill f16
 ```
+
+To enable vision (`image_url`) on 20 GB VRAM without consuming extra VRAM at 131K context, add `--mmproj /path/to/Qwen4-35B-A3B-mmproj-BF16.gguf --vision-reserve 9999` (keeps the 849 MiB vision weights in host RAM and streams them only when encoding an image).
 
 ### 4. Query the OpenAI-Compatible API
 

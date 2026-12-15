@@ -17,6 +17,8 @@ pub enum Depth {
     /// Three drafts with the same rule one stage further (TODO S2): draft 2 is verified when the margins
     /// of drafts 1 and 2 reach `m1`, `m2`; draft 3 when, in addition, draft 3's reaches `m3`.
     Margins3([f32; 3]),
+    /// General `k` drafts (2 ..= `MAX_COLS - 1`) gated by per-draft logit margins.
+    MarginsN(usize, [f32; MAX_COLS - 1]),
 }
 
 impl Depth {
@@ -30,12 +32,17 @@ impl Depth {
         if n == 0 { Depth::Off } else { Depth::Fixed(n) }
     }
 
-    /// From the command-line pair `--spec n` + `--margins m1,m2[,m3]`: two thresholds gate two drafts,
-    /// three gate three; any other combination ignores the margins (as before this type existed).
+    /// From the command-line pair `--spec n` + `--margins m1,m2[,...]`: `n` thresholds gate `n` drafts;
+    /// any other combination ignores the margins.
     pub fn from_parts(n: usize, margins: Option<&[f32]>) -> Depth {
         match (n, margins) {
             (2, Some(&[a, b])) => Depth::Margins([a, b]),
             (3, Some(&[a, b, c])) => Depth::Margins3([a, b, c]),
+            (k, Some(ms)) if (2..MAX_COLS).contains(&k) && ms.len() == k => {
+                let mut arr = [0.0f32; MAX_COLS - 1];
+                arr[..k].copy_from_slice(ms);
+                Depth::MarginsN(k, arr)
+            }
             _ => Depth::fixed(n),
         }
     }
@@ -47,6 +54,7 @@ impl Depth {
             Depth::Fixed(n) => n,
             Depth::Margins(_) => 2,
             Depth::Margins3(_) => 3,
+            Depth::MarginsN(k, _) => k,
         }
     }
 
@@ -55,6 +63,7 @@ impl Depth {
         match self {
             Depth::Margins(m) => Some(m.to_vec()),
             Depth::Margins3(m) => Some(m.to_vec()),
+            Depth::MarginsN(k, m) => Some(m[..k].to_vec()),
             _ => None,
         }
     }
@@ -65,6 +74,7 @@ impl Depth {
         let t: &[f32] = match &self {
             Depth::Margins(t) => t,
             Depth::Margins3(t) => t,
+            Depth::MarginsN(k, t) => &t[..*k],
             _ => return margins.len(),
         };
         // draft j (j ≥ 1) is verified while the margins of drafts 0 ..= j all reach their thresholds

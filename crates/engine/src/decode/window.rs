@@ -251,7 +251,7 @@ impl<'g> Decoder<'g> {
         params: Option<&[SampleParams]>,
     ) -> Result<Option<gpu::Timings>> {
         let cols = toks.len();
-        assert!((1..=MAX_COLS).contains(&cols), "1..=4 columns");
+        assert!((1..=MAX_COLS).contains(&cols), "1..=MAX_COLS columns");
         assert!(
             pos as usize + cols <= self.ctx as usize,
             "window beyond the context"

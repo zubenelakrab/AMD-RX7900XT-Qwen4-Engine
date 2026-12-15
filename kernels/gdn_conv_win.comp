@@ -20,21 +20,21 @@ layout(push_constant, scalar) uniform P {
     uint stride;
     uint pad;
 } p;
-shared float part[16];
+shared float part[48];
 void main() {
     uint c = gl_GlobalInvocationID.x;
-    uint n = min(p.step.v[2], 4u);
-    float h[7];
+    uint n = min(p.step.v[2], 12u);
+    float h[15];
     h[0] = p.win.v[c]; h[1] = p.win.v[8192u + c]; h[2] = p.win.v[16384u + c];
-    for (uint i = 0u; i < 4u; i++) h[3u + i] = i < n ? p.store.v[8192u * i + c] : 0.0;
-    float s[7];
+    for (uint i = 0u; i < 12u; i++) h[3u + i] = i < n ? p.store.v[8192u * i + c] : 0.0;
+    float s[15];
     s[0] = h[n]; s[1] = h[n + 1u]; s[2] = h[n + 2u];
     if (n > 0u) {
         p.win.v[c] = s[0];
         p.win.v[8192u + c] = s[1];
         p.win.v[16384u + c] = s[2];
     }
-    for (uint i = 0u; i < 4u; i++) {
+    for (uint i = 0u; i < 12u; i++) {
         s[3u + i] = 0.0;
         if (i < p.cols) {
             s[3u + i] = p.qkv.v[p.stride * i + c];

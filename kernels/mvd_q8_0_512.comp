@@ -32,10 +32,17 @@ void main() {
     uint j16 = t & 15u, stream = t >> 4;
     bool odd = (j16 & 1u) != 0u;
 
-    vec4 xr[NCOL][8];
+    const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+    const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
+    vec4 xr[NCOL_F32][8];
+    uvec2 xh[NCOL_F16][8];
     [[unroll]] for (uint c = 0u; c < NCOL; c++) {
         XV4 xb = XV4(p.x + uint64_t(4u * c * p.x_col));
-        [[unroll]] for (uint g = 0u; g < 8u; g++) xr[c][g] = xb.v[8u * j16 + g];
+        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+            vec4 xv = xb.v[8u * j16 + g];
+            if (NCOL <= 4u) xr[c][g] = xv;
+            else xh[c][g] = pack_f16v4(xv);
+        }
     }
 
     uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
@@ -45,26 +52,42 @@ void main() {
 
     for (uint i = 0u; i < iters; i++) {
         uint row = r0 + stream + 16u * i;
-        precise float a[NCOL];
+        float a[NCOL];
         [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
         if (row < rend) {
             uint64_t ra = wa + uint64_t(row) * uint64_t(p.row_bytes);
             uvec4 u0 = W32V4(ra).v[0], u1 = W32V4(ra).v[1];
             uint q[9] = uint[9](u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w, W32(ra).v[8]);
             float d = unpackHalf2x16(odd ? (q[0] >> 16) : q[0]).x;
-            precise float sm[NCOL];
-            [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] = 0.0;
-            [[unroll]] for (uint j = 0u; j < 8u; j++) {
-                int qw = int(odd ? q[j + 1u] : ((q[j] >> 16) | (q[j + 1u] << 16)));
-                vec4 wv = vec4(
-                    float(bitfieldExtract(qw, 0, 8)),
-                    float(bitfieldExtract(qw, 8, 8)),
-                    float(bitfieldExtract(qw, 16, 8)),
-                    float(bitfieldExtract(qw, 24, 8))
-                );
-                [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] += dot(wv, xr[c][j]);
+            if (NCOL <= 4u) {
+                precise float sm[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] = 0.0;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    int qw = int(odd ? q[j + 1u] : ((q[j] >> 16) | (q[j + 1u] << 16)));
+                    vec4 wv = vec4(
+                        float(bitfieldExtract(qw, 0, 8)),
+                        float(bitfieldExtract(qw, 8, 8)),
+                        float(bitfieldExtract(qw, 16, 8)),
+                        float(bitfieldExtract(qw, 24, 8))
+                    );
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] += dot(wv, xr[c][j]);
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * sm[c];
+            } else {
+                float sm[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] = 0.0;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    int qw = int(odd ? q[j + 1u] : ((q[j] >> 16) | (q[j + 1u] << 16)));
+                    vec4 wv = vec4(
+                        float(bitfieldExtract(qw, 0, 8)),
+                        float(bitfieldExtract(qw, 8, 8)),
+                        float(bitfieldExtract(qw, 16, 8)),
+                        float(bitfieldExtract(qw, 24, 8))
+                    );
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) sm[c] = fma_f16v4(sm[c], wv, xh[c][j]);
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * sm[c];
             }
-            [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * sm[c];
         }
         [[unroll]] for (uint c = 0u; c < NCOL; c++) {
             float v = a[c];

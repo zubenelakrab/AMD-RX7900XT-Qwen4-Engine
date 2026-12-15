@@ -91,6 +91,10 @@ fn main() {
         .split(',')
         .map(|s| s.parse().unwrap())
         .collect();
+    let widths: Vec<usize> = arg(&a, "--widths", "2,3,4")
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
     let rounds: usize = arg(&a, "--rounds", "48").parse().unwrap();
     let reps: usize = arg(&a, "--reps", "24").parse().unwrap();
     let prompt = arg(&a, "--prompt", "long80k");
@@ -235,7 +239,9 @@ fn main() {
             ([s(t0, t1), s(t1, t2), s(t2, t3), s(t0, t3)], td, tw)
         };
         let mut measured = Vec::new();
-        for cols in [2usize, 3, 4] {
+        let skip_elog = std::env::var("AMD_ENGINE_MOE_TOP_K").is_ok()
+            || std::env::var("AMD_ENGINE_MOE_TOP_P").is_ok();
+        for &cols in &widths {
             // warm-up (records the commands)
             for _ in 0..4 {
                 round(&mut dec, &mut pos, cols);
@@ -284,17 +290,19 @@ fn main() {
             labels.sort_by(|a, b| b.1.total_cmp(&a.1));
             dec.set_timed(false).unwrap();
             // 4. distinct experts
-            dec.set_expert_log(1).unwrap();
             let mut distinct = [0f64; 40];
-            let n_log = 16;
-            for _ in 0..n_log {
-                round(&mut dec, &mut pos, cols);
-                let d = dec.take_expert_ids().unwrap().distinct();
-                for il in 0..40 {
-                    distinct[il] += d[il] as f64 / n_log as f64;
+            if !skip_elog {
+                dec.set_expert_log(1).unwrap();
+                let n_log = 16;
+                for _ in 0..n_log {
+                    round(&mut dec, &mut pos, cols);
+                    let d = dec.take_expert_ids().unwrap().distinct();
+                    for il in 0..40 {
+                        distinct[il] += d[il] as f64 / n_log as f64;
+                    }
                 }
+                dec.set_expert_log(0).unwrap();
             }
-            dec.set_expert_log(0).unwrap();
             let expert_read: f64 = (0..40)
                 .map(|il| distinct[il] * expert_bytes[il] as f64)
                 .sum();
@@ -330,10 +338,10 @@ fn main() {
             })
             .collect();
         let mut ablation = Vec::new();
-        for cols in [2usize, 3, 4] {
+        for &cols in &widths {
             let mut v: Vec<Vec<f64>> = vec![Vec::new(); skips.len()];
             for i in 0..reps {
-                let q = pos - 4 * (i + 1);
+                let q = pos - 8 * (i + 1);
                 let pl = ples(q, cols);
                 for (j, (_, skip)) in skips.iter().enumerate() {
                     dec.set_skip(skip).unwrap();
