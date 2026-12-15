@@ -4,7 +4,7 @@
 
 A single-model Vulkan compute inference engine for **Qwen4-35B-A3B** (architecture `qwen4exp`, GGUF `IQ3_XXS` / `IQ2`–`IQ3` SC117 & `UD-IQ4_XS` quantizations) tuned specifically for the **AMD Radeon RX 7900 XT** (Navi 31, **84 Compute Units**, 20 GB GDDR6, 320-bit memory bus) on Linux with Mesa RADV.
 
-Fork of [Maggus407/AMD-Engine](https://github.com/Maggus407/AMD-Engine) incorporating the SC117 `IQ2`/`IQ3` kernel support from [jarojarojaro-jaro/7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx), extended with 84-CU RDNA 3 compute kernels, wave-aligned workgroup scheduling, hardware `v_fma_mix_f32` dequantization, lossless `W4+W12` hybrid verification, narrow-grid `s256x4` sparse decode, online EMA adaptive draft depth (`--spec-adaptive`), prefill tail trimming, and automatic RX 7900 XT preset detection.
+Fork of [Maggus407/AMD-Engine](https://github.com/Maggus407/AMD-Engine) incorporating the SC117 `IQ2`/`IQ3` kernel support from [jarojarojaro-jaro/7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx), extended with 84-CU RDNA 3 compute kernels, wave-aligned workgroup scheduling, hardware `v_fma_mix_f32` dequantization, lossless `W4+W12` hybrid verification, narrow-grid `s256x4` sparse decode, online EMA adaptive draft depth (`--spec-adaptive`), fused `IQ3_XXS`/`IQ3_S` prefill expert GEMMs (`gemm_expgu_iq3_*`), align-2 `WAHEAD` prefetching, zero-allocation PLE lookups, and automatic RX 7900 XT preset detection.
 
 ---
 
@@ -45,11 +45,13 @@ Extending the decode window to 12 columns (`MAX_COLS = 12`) with zero-spill `uve
 | `big_edit_nt` (large refactor with suffix reuse) | 478.0 tok/s | **639.1 tok/s** | **+33.7%** | **Bit-exact** |
 | **9-task mixed suite mean (`265 W`)** | 367.9 tok/s | **398.4 tok/s** | **+8.3%** | Full 8/8 MoE, 248K vocab |
 
-### Latest Lossless Serving Release (3-Run Median A/B, 265 W Power Cap)
+### Latest Lossless Serving & IQ3 Prefill Release (265 W Power Cap)
+
+#### 1. Narrow-Grid `s256x4`, `--spec-adaptive`, Prefill Tail Trim & Token-ID Delimiters (`a444932 → 1bea08e`, 3-Run Median A/B)
 
 Measured on Linux (Mesa RADV, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `engram-Q8_0` PLE shard, `Q8_0` KV cache, `--rx7900xt --spec 3 --margins 0.5,1,2 --spec-adaptive --suffix auto --draft-vocab q4x-pl --prefill f16`, `ATTN_SPARSE_WG=256` gated to `cols <= 4`, `AMD_ENGINE_CKPT_EVERY=4096`, 3-run median per workload, max junction `84 °C`):
 
-| Workload | Previous `a444932` (Decode / Prefill) | **Current Release (Decode / Prefill)** | Decode Delta | Prefill Delta | Parity (SHA-256) |
+| Workload | Previous `a444932` (Decode / Prefill) | **Release `1bea08e` (Decode / Prefill)** | Decode Delta | Prefill Delta | Parity (SHA-256) |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `code` (77 tok prompt, thinking) | 312.1 / 924.0 tok/s | **313.1 / 1,089.6 tok/s** | +0.3% | **+17.9%** | **Bit-exact** |
 | `es` (59 tok prompt, Spanish thinking) | 278.3 / 903.9 tok/s | **284.1 / 977.4 tok/s** | **+2.1%** | **+8.1%** | **Bit-exact** |
@@ -68,7 +70,17 @@ Measured on Linux (Mesa RADV, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `engram-Q8_0` PL
 
 *\*`long_8k` cold prefill measured in isolated cold-session A/B (`2,643.2 ms → 2,585.7 ms`); decode measured across 3-run median (`337.1` vs. `336.9 tok/s`).*
 
-**Live 128K multi-turn serving validation** (`qwen4-huihui-swift-iq3-xxs`, `--ctx 131072`, RAM-streamed `--mmproj`, `265 W` cap): `37` consecutive requests scaling up to **`117,241` context tokens** completed with `0` failures, **`335.1 tok/s`** sustained global decode mean (**`531.8 tok/s`** peak), **`3,620 tok/s`** incremental prefill (`96.9%` prefix cache reuse across 3.46M cached prompt tokens), **`61.1%`** adaptive MTP acceptance, and `18.14 / 19.98 GiB` VRAM usage.
+#### 2. Fused `IQ3_XXS`/`IQ3_S` Prefill GEMM, Align-2 `WAHEAD` & Zero-Alloc PLE (Warm 2-Run A/B vs. `1bea08e`, 265 W)
+
+Fusing `gate + up + SwiGLU` into single-pass WMMA kernels (`gemm_expgu_iq3_xxs`, `gemm_expgu_iq3_s`), replacing 40 byte loads with 3 align-2 vector loads + `WAHEAD=1` (`PF_EXP_WAHEAD=1`, `PF_EXP_AHEAD=2`, `192 VGPRs`, `0 spills`, `32,768 B LDS`), and eliminating per-head PLE heap allocations delivers consistent prefill gains across every prompt length:
+
+| Configuration | Short/Med Prefill (`59–628` tok) | `med_2k` (`2,081` tok) | `long_8k` (`11,120` tok) | `long_20k` (`22,561` tok) | 8-Task Decode Mean | Parity vs. `1bea08e` |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Previous `1bea08e` baseline | +0.0% | 3,958.5 tok/s (`525.7 ms`) | 4,270.3 tok/s (`2,604 ms`) | 4,221.9 tok/s (`5,344 ms`) | 384.2 tok/s | Reference |
+| Align-2 + `WAHEAD=1` + zero-alloc PLE (`PF_EXP_GU=0`) | **+3.2%** | 4,014.5 tok/s (`+1.4%`) | 4,322.3 tok/s (`+1.2%`) | 4,273.8 tok/s (`+1.2%`) | 380.9 tok/s | **8 / 8 SHA-256 bit-exact** |
+| **Current default (`gemm_expgu_iq3_*` + `AHEAD=2` + `WAHEAD=1`)** | **+4.3%** | **4,074.2 tok/s (`+2.9%`, -15 ms)** | **4,402.9 tok/s (`+3.1%`, -79 ms)** | **4,349.9 tok/s (`+3.0%`, -157 ms)** | **388.8 tok/s (`+1.2%`)** | F13 1-ULP f16 *(matches upstream `IQ4_XS`)* |
+
+**Live 128K multi-turn serving validation** (`qwen4-huihui-swift-iq3-xxs`, `--ctx 131072`, RAM-streamed `--mmproj`, `265 W` cap): `39` consecutive requests scaling all the way to **`128,188` context tokens** (`97.8%` of 128K) processed **`3,585,268` prefill tokens at `4,095 tok/s` sustained** (`4,075 tok/s` live during a `122,953`-token re-prefill at `264 W` and `87 °C` junction), **`340.8 tok/s`** sustained global decode mean across `15,098` generated tokens, **`62.7%`** adaptive MTP acceptance, `18.38 / 19.98 GiB` VRAM usage, and **`0` failures**.
 
 ---
 
@@ -114,7 +126,9 @@ Upstream kernel grid parameters were tuned for the 96-CU RX 7900 XTX (`192 WGs =
 - **`kernels/attn_sparse.comp`**: 128-bit `W32V4` Phase-1 key/scale loads + 64-bit `W32V2` Phase-3 value loads + `ATTN_SPARSE_AHEAD=4` (`-40 µs` at 1K, `-44 µs` at 16K), plus `s256x4` Q8 sparse decode (`ATTN_SPARSE_WG=256`, 8 waves = 4 wave-pairs × 2 Q-heads, auto-enabled by `--rx7900xt` and gated in `crates/engine/src/attn/sparse.rs` to narrow decode grids `cols <= 4` while keeping `WG=64` for wide `cols >= 5` suffix verify, F16, and prefill to avoid 4× redundant K/V reads once 84 CUs are saturated).
 - **Batched MTP Catch-Up & Draft**: When `n_catch >= 2` accepted columns catch up into `blk.40` (MTP), `mtp_in`, `eh_proj`, `hc_attn`, and `attn_append` execute in a single batched multi-column pass (`Batch::cols`) rather than sequential 1-column dispatches, paired with fused `kernels/mvr_q4_k_2048_gu.comp`.
 
-### 7. Adaptive Speculation, Prefill Trimming & Token-ID Delimiters
+### 7. Adaptive Speculation, Prefill Acceleration, Zero-Alloc PLE & Token-ID Delimiters
+- **Fused `IQ3_XXS`/`IQ3_S` prefill expert GEMMs (`gemm_expgu_iq3_xxs.comp`, `gemm_expgu_iq3_s.comp`) + align-2 `WAHEAD` (`w16_iq3_xxs.glsl`, `w16_iq3_s.glsl`)**: Fuses routed `gate + up + SwiGLU` into a single WMMA pass (eliminating 40 GEMMs, 40 `swiglu_pack16` dispatches, and ~2.56 GiB of intermediate VRAM traffic per 2,048-token chunk), replaces 40 byte loads per 64-weight tile with 3 align-2 vector loads (`W16`/`W64A2`/`W128A2`), and enables `PF_EXP_AHEAD=2` + `PF_EXP_WAHEAD=1` in `--rx7900xt` (`192 VGPRs`, `0 spills`, `32,768 B LDS`). Set `PF_EXP_GU=0` for strict non-fused bit-identity (`8 / 8` SHA-256 verified).
+- **Zero-allocation PLE lookups + opt-in row cache (`crates/model/src/ple.rs`, `crates/engine/src/spec/generate.rs`)**: `View::dequant_rows_into` and `ple::embedding_into` eliminate 16 per-head `Vec<f32>` heap allocations per token across parallel prefill (`par_chunks_exact_mut`) and decode rounds. An optional lock-free thread-local direct-mapped cache (`AMD_ENGINE_PLE_CACHE=1`, off by default) is available for 16 GB RAM hosts where the PLE table faults from SSD.
 - **Online EMA adaptive draft depth (`--spec-adaptive` / `AMD_ENGINE_SPEC_ADAPTIVE=1`)**: Tracks per-position acceptance via an exponential moving average (`crates/engine/src/spec/adaptive.rs`), cutting low-acceptance draft positions and periodically probing to recover when text predictability rises (100% lossless; reduces rounds on harder reasoning/non-English prompts by 2–4% while preserving exact outputs).
 - **Prefill padded-expert trim (`routed_tokens`)**: Trims MoE routing, SwiGLU, and routed expert work on padding tokens in partial prefill tail chunks (`crates/engine/src/decode/prefill/{layout,moe,run}.rs`), accelerating short/unaligned prompt prefill by `+3.7%` to `+17.9%`.
 - **Configurable checkpoint interval (`AMD_ENGINE_CKPT_EVERY` / `CKPT_EVERY`)**: Allows tuning the prompt checkpoint interval (default `2048`; setting `4096` cuts 11K-token prefill latency by `-58 ms` / `+2.2%`).
@@ -139,7 +153,7 @@ Every optimization was validated against the CPU f64 reference implementation an
 | `mtp::mtp_vs_reference` | 43 catch-up positions + chained drafts | **PASS** (43/43 greedy equal, rel-L2 `4.0e-5`) |
 | `window::window_vs_steps` | 2,400 tokens, 1,423 windows, 3,633 columns vs. plain step decoding | **PASS (`0 / 2,400` differing positions — 100% bit-exact)** |
 | Workspace CPU & HTTP tests | 37 engine (`spec::adaptive::*`, `tail_sort_fits_dense_scratch`), 16 server lib, 22 scripted HTTP (`literal_tags_in_generated_tokens`, `tool_call_inside_a_round`, `images`), 11 crate tests | **PASS (`86 / 86`, 0 GPU required)** |
-| End-to-end A/B parity | 11 workloads (short, thinking, Spanish, `temp=0.6`, suffix edits, 11.1K context) vs. `a444932` | **PASS (`11 / 11` SHA-256 bit-exact)** |
+| End-to-end A/B parity | 11 workloads vs. `a444932` (`1bea08e`) + 8 prefill/decode workloads vs. `1bea08e` (`PF_EXP_GU=0`) | **PASS (`11 / 11` & `8 / 8` SHA-256 bit-exact)** |
 
 ---
 
@@ -190,8 +204,10 @@ target/release/amd-engine-server \
 
 Key environment variables (all overrideable):
 - `ATTN_SPARSE_WG=256` — auto-enabled by `--rx7900xt` for narrow decode grids (`cols <= 4`); set `64` to force 2-wave decode everywhere.
+- `PF_EXP_AHEAD=2` / `PF_EXP_WAHEAD=1` — auto-enabled by `--rx7900xt` for prefill expert GEMM pipelining (`PF_EXP_GU=0` disables fused `gate+up+SwiGLU`).
 - `AMD_ENGINE_SPEC_ADAPTIVE=1` — equivalent to `--spec-adaptive`.
 - `AMD_ENGINE_CKPT_EVERY=4096` (alias `CKPT_EVERY`) — prompt checkpoint interval in tokens (default `2048`).
+- `AMD_ENGINE_PLE_CACHE=1` — opt-in thread-local direct-mapped PLE row cache for low-RAM hosts (default off).
 - `AMD_ENGINE_PREFIX_CACHE_MB=8192` — host-RAM L2 prefix cache budget in MiB (`0` = off).
 
 To enable vision (`image_url`) on 20 GB VRAM without consuming extra VRAM at 131K context, add `--mmproj /path/to/Qwen4-35B-A3B-mmproj-BF16.gguf --vision-reserve 9999` (keeps the 849 MiB vision weights in host RAM and streams them only when encoding an image).
@@ -262,4 +278,5 @@ MIT License (see `LICENSE` and `THIRD-PARTY-NOTICES.md`).
 - SC117 `IQ2`/`IQ3` quantization and untiered VRAM support: [jarojarojaro-jaro/7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx)
 - Online EMA adaptive speculative depth controller (`--spec-adaptive`): [sxiii/MAD-Engine](https://github.com/sxiii/MAD-Engine)
 - Configurable prompt checkpoint interval (`AMD_ENGINE_CKPT_EVERY`): [arjeousski/AMD-XTX-Qwen4-Engine](https://github.com/arjeousski/AMD-XTX-Qwen4-Engine)
+- Opt-in in-RAM PLE row cache concept (`AMD_ENGINE_PLE_CACHE`): [FeliksMaks/Qwen4-Vulkan-AMD](https://github.com/FeliksMaks/Qwen4-Vulkan-AMD)
 - Quantization block formats and reference routines derived from `llama.cpp` (MIT).
