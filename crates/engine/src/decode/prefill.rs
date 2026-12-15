@@ -110,7 +110,8 @@ args!(ExpGuArgs {
     row_bytes: u32,
     k: u32,
     rows: u32,
-    pad: u32
+    pad: u32,
+    lut: u64
 });
 args!(CombArgs {
     res: u64,
@@ -284,10 +285,10 @@ pub(super) struct Prefill {
     /// waves per workgroup, token tiles and element tiles per wave, grid x along the elements:
     /// `PF_HC_FUSE=WG.TN.TI.XI` (`WG.TN` = TI 1, XI 0), single f16 only; `None` = the two kernels.
     upmix: Option<(Kernel, [u32; 4])>,
-    /// Gate + up + SwiGLU of the routed experts in one kernel (`gemm_expgu_iq4_xs.comp`, TODO F13):
-    /// the default with single f16 where gate and up are IQ4_XS; `None` (`PF_EXP_GU=0`, split, exact
-    /// mode) = two products and `swiglu_pack16`.
-    exp_gu: Option<Kernel>,
+    /// Gate + up + SwiGLU of the routed experts in one kernel (`gemm_expgu_*.comp`, TODO F13):
+    /// the default with single f16 where gate and up share a supported type (`IQ4_XS`, `IQ3_XXS`,
+    /// `IQ3_S`); empty (`PF_EXP_GU=0`, split, exact mode) = two products and `swiglu_pack16`.
+    exp_gu: Vec<(GgmlType, Kernel)>,
     comb: Kernel,
     conv: Kernel,
     delta: Kernel,

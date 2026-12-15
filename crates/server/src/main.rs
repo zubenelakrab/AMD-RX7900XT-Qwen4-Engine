@@ -39,7 +39,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 fn apply_rx7900xt_preset() {
-    const DEFAULTS: [(&str, &str); 37] = [
+    const DEFAULTS: [(&str, &str); 39] = [
         ("AMD_ENGINE_MVR_IQ_FAST", "1"),
         ("AMD_ENGINE_MVR_IQ_FUSED_GU", "1"),
         ("AMD_ENGINE_MVR_IQ_DEDUP", "1"),
@@ -77,6 +77,8 @@ fn apply_rx7900xt_preset() {
         ("AMD_ENGINE_ADAPT_MTP", "1"),
         ("AMD_ENGINE_PLE_POPULATE", "1"),
         ("PF_MAX_TOK", "2048"),
+        ("PF_EXP_AHEAD", "2"),
+        ("PF_EXP_WAHEAD", "1"),
     ];
     for (k, v) in DEFAULTS {
         if std::env::var_os(k).is_none() {

@@ -4,6 +4,9 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32 { uint v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer W16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer W32A2 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer W64A2 { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer W128A2 { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer W128 { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer W64 { uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32V4 { uvec4 v[]; };

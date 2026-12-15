@@ -17,6 +17,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #include "wbuf.glsl"
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint WAHEAD = 0;
 layout(push_constant, scalar) uniform P {
     uint64_t wg;       // gate: expert 0, row 0
     uint64_t wu;       // up
@@ -28,6 +29,7 @@ layout(push_constant, scalar) uniform P {
     uint K;            // multiple of 128
     uint rows;         // rows of gate and of up (FF)
     uint pad;
+    uint64_t lut;      // vk_iq_grids BDA (0 if unused)
 } p;
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer A16 { float16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
@@ -36,6 +38,16 @@ shared uint lds[KS * 128u * 8u];
 #include "f16split.glsl"
 float wq[16];
 void w16(uint64_t ra, uint g);
+#ifdef W16_RAW
+void w16_fetch(uint64_t ra, uint g0, out uint r[W16_RAW]);
+void w16_from(uint r[W16_RAW], uint g);
+#define WA (WAHEAD != 0u)
+#else
+#define W16_RAW 1
+void w16_fetch(uint64_t ra, uint g0, out uint r[1]) { r[0] = 0u; }
+void w16_from(uint r[1], uint g) {}
+#define WA false
+#endif
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -50,6 +62,13 @@ vec4 sw(vec4 g, vec4 u) { return g / (1.0 + exp(-g)) * u; }
         [[unroll]] for (uint i = 0u; i < 8u; i++) \
             lds[(ks * 128u + R) * 8u + i] = h2(vec2(wq[2u * i], wq[2u * i + 1u])); \
     }
+#define DECODE_RAW(kb, raw) \
+    [[unroll]] for (uint j = 0u; j < 4u; j++) { \
+        uint ks = (L % 2u) * 4u + j; \
+        w16_from(raw, kb * KS + ks); \
+        [[unroll]] for (uint i = 0u; i < 8u; i++) \
+            lds[(ks * 128u + R) * 8u + i] = h2(vec2(wq[2u * i], wq[2u * i + 1u])); \
+    }
 // The whole wave for N pair tiles, without a branch around a load (gemm_exp.glsl RUN_AHEAD).
 #define RUN(N) { \
     ACC ag[N], au[N]; \
@@ -59,9 +78,12 @@ vec4 sw(vec4 g, vec4 u) { return g / (1.0 + exp(-g)) * u; }
         au[i] = ACC(0.0); \
         coopMatLoad(q[i], B.v, bo[i], 16u, gl_CooperativeMatrixLayoutColumnMajor); \
     } \
+    uint raw[W16_RAW]; \
+    if (WA) w16_fetch(ra, (L % 2u) * 4u, raw); \
     for (uint kb = 0u; kb < kg / KS; kb++) { \
-        DECODE(kb) \
+        if (WA) { DECODE_RAW(kb, raw) } else { DECODE(kb) } \
         barrier(); \
+        if (WA) w16_fetch(ra, min(kb + 1u, kg / KS - 1u) * KS + (L % 2u) * 4u, raw); \
         [[unroll]] for (uint ks = 0u; ks < KS; ks++) { \
             MA mg, mu; \
             coopMatLoad(mg, lds, (ks * 128u + 16u * it) * 8u, 8u, gl_CooperativeMatrixLayoutRowMajor); \

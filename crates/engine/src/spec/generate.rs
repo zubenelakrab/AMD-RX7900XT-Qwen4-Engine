@@ -18,13 +18,18 @@ pub fn generate_in(
     assert!(!prompt.is_empty() && cfg.n > 0);
     cfg.depth.check();
     assert!(cfg.params.n_hist as usize <= crate::sample::MAX_HIST);
-    let ple = |seq: &[u32], cur: u32| {
+    let ple_into = |seq: &[u32], cur: u32, dst: &mut [f32]| {
         let n = seq.len();
         let prev = [
             n.checked_sub(1).map(|i| seq[i]),
             n.checked_sub(2).map(|i| seq[i]),
         ];
-        model::ple::embedding(w, &model::ple::rows(&w.cfg, cur, prev))
+        model::ple::embedding_into(w, &model::ple::rows(&w.cfg, cur, prev), dst);
+    };
+    let ple = |seq: &[u32], cur: u32| {
+        let mut out = vec![0f32; 2048];
+        ple_into(seq, cur, &mut out);
+        out
     };
     let spec = cfg.depth.drafts() > 0;
     let mut st = Stats::default();
@@ -64,10 +69,14 @@ pub fn generate_in(
     LIVE_PREFILL_START.store(start as u64, AtomicOrdering::Relaxed);
     LIVE_PREFILL_POS.store(start as u64, AtomicOrdering::Relaxed);
     let gather = |pos: usize, n: usize| -> Vec<f32> {
-        (pos..pos + n)
-            .into_par_iter()
-            .flat_map_iter(|i| ple(&prompt[..i], prompt[i]))
-            .collect()
+        let mut out = vec![0f32; n * 2048];
+        out.par_chunks_exact_mut(2048)
+            .enumerate()
+            .for_each(|(k, dst)| {
+                let i = pos + k;
+                ple_into(&prompt[..i], prompt[i], dst);
+            });
+        out
     };
     // PLE rows of the next chunk, gathered on the host while the GPU runs the current one
     let mut ahead: Option<(usize, usize, Vec<f32>)> = None;
@@ -198,6 +207,7 @@ pub fn generate_in(
         *t = now;
         d
     };
+    let mut ples_win = vec![0f32; MAX_COLS * 2048];
     while seq.len() - np < cfg.n && !eog {
         if cancelled || gone() {
             cancelled = true;
@@ -356,9 +366,9 @@ pub fn generate_in(
         toks.extend(&drafts);
         // the PLE lookup reads the two predecessors only: carry those, not a copy of the whole prefix
         let mut ctx_seq = seq[pos0.saturating_sub(2)..pos0].to_vec();
-        let mut ples = Vec::with_capacity(toks.len() * 2048);
-        for &tk in &toks {
-            ples.extend(ple(&ctx_seq, tk));
+        let ples = &mut ples_win[..toks.len() * 2048];
+        for (c, &tk) in toks.iter().enumerate() {
+            ple_into(&ctx_seq, tk, &mut ples[c * 2048..(c + 1) * 2048]);
             ctx_seq.push(tk);
         }
         let dp = lap(&mut t);

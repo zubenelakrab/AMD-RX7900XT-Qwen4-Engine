@@ -78,6 +78,12 @@ impl View {
         assert!(r0 + n <= self.rows);
         quant::dequantize_rows(m, &self.t, self.row0 + r0, n)
     }
+    /// Dequantise rows `[r0, r0+n)` of this view directly into `dst` (zero heap allocation).
+    pub fn dequant_rows_into(&self, m: &Model, r0: u64, n: u64, dst: &mut [f32]) {
+        assert!(r0 + n <= self.rows);
+        assert_eq!(dst.len(), (self.t.row_len() * n) as usize);
+        quant::dequantize(self.t.ty, m.rows(&self.t, self.row0 + r0, n), dst);
+    }
     pub fn dequant(&self, m: &Model) -> Vec<f32> {
         self.dequant_rows(m, 0, self.rows)
     }

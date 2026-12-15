@@ -2,5 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 // Gate + up + SwiGLU of the routed experts in the prefill (inc/gemm_expgu.glsl), weights iq4_xs.
 #include "common.glsl"
+// words a thread holds of its next weight block (inc/gemm_expgu.glsl WAHEAD)
+#define W16_RAW 10
 #include "gemm_expgu.glsl"
 #include "w16_iq4_xs.glsl"

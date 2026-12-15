@@ -8,8 +8,52 @@
 //! row[h] = mixed % vocab[h] + offset[h] (u64 wrapping multiply).
 
 use crate::{Config, Weights};
+use std::cell::RefCell;
+use std::sync::OnceLock;
 
 pub const N_HEADS: usize = 16;
+
+/// Lock-free thread-local direct-mapped cache for dequantized PLE rows (16,384 × 128 f32 = 8 MiB/thread).
+/// Enabled via `AMD_ENGINE_PLE_CACHE=1`; keyed by `(table_ptr, row)` so results are 100% bit-exact.
+const CACHE_BITS: u32 = 14;
+const CACHE_SLOTS: usize = 1 << CACHE_BITS;
+
+struct RowCache {
+    dim: usize,
+    tags: Vec<(usize, u64)>,
+    vals: Vec<f32>,
+}
+
+impl RowCache {
+    fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            tags: vec![(0, u64::MAX); CACHE_SLOTS],
+            vals: vec![0.0; CACHE_SLOTS * dim],
+        }
+    }
+
+    #[inline]
+    fn get_or_load(&mut self, w: &Weights, table_id: usize, r: u64, dst: &mut [f32]) {
+        let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - CACHE_BITS)) as usize;
+        let base = slot * self.dim;
+        let cached = &mut self.vals[base..base + self.dim];
+        if self.tags[slot] != (table_id, r) {
+            w.ple_table.dequant_rows_into(&w.model, r, 1, cached);
+            self.tags[slot] = (table_id, r);
+        }
+        dst.copy_from_slice(cached);
+    }
+}
+
+thread_local! {
+    static TL_CACHE: RefCell<Option<RowCache>> = const { RefCell::new(None) };
+}
+
+fn ple_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AMD_ENGINE_PLE_CACHE").as_deref() == Ok("1"))
+}
 
 /// Row indices into `per_layer_token_embd` for one position. `prev[0]` = token at p-1, `prev[1]` = p-2;
 /// `None` = before the sequence start.
@@ -51,13 +95,36 @@ pub fn rows_for_sequence(cfg: &Config, toks: &[u32]) -> Vec<[u64; N_HEADS]> {
         .collect()
 }
 
+/// Gathers the embedding of one position directly into `out` (`16 * ple_dim` floats, head-major),
+/// avoiding per-head heap allocations.
+pub fn embedding_into(w: &Weights, rows: &[u64; N_HEADS], out: &mut [f32]) {
+    let d = w.cfg.ple_dim as usize;
+    assert_eq!(out.len(), N_HEADS * d);
+    if ple_cache_enabled() {
+        let table_id = w.model.rows(&w.ple_table.t, 0, 1).as_ptr() as usize;
+        TL_CACHE.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let cache = match opt.as_mut() {
+                Some(c) if c.dim == d => c,
+                _ => opt.insert(RowCache::new(d)),
+            };
+            for (h, &r) in rows.iter().enumerate() {
+                cache.get_or_load(w, table_id, r, &mut out[h * d..(h + 1) * d]);
+            }
+        });
+    } else {
+        for (h, &r) in rows.iter().enumerate() {
+            w.ple_table
+                .dequant_rows_into(&w.model, r, 1, &mut out[h * d..(h + 1) * d]);
+        }
+    }
+}
+
 /// The gathered embedding of one position: 16 heads × 128 = 2048 floats, head-major (`emb[128 h + j]`).
 pub fn embedding(w: &Weights, rows: &[u64; N_HEADS]) -> Vec<f32> {
-    let d = w.cfg.ple_dim as u64;
-    let mut out = Vec::with_capacity(N_HEADS * d as usize);
-    for &r in rows {
-        out.extend(w.ple_table.dequant_rows(&w.model, r, 1));
-    }
+    let d = w.cfg.ple_dim as usize;
+    let mut out = vec![0f32; N_HEADS * d];
+    embedding_into(w, rows, &mut out);
     out
 }
 

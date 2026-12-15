@@ -58,6 +58,7 @@ Environment
   AMD_ENGINE_SPEC_ADAPTIVE  1 = enable --spec-adaptive online EMA depth cap (default off)
   AMD_ENGINE_CKPT_EVERY  prompt checkpoint interval in tokens (default 2048; CKPT_EVERY alias)
   ATTN_SPARSE_WG       Q8 sparse decode workgroup width: 64 or 256 (s256x4 for cols <= 4; 256 on --rx7900xt)
+  AMD_ENGINE_PLE_CACHE 1 = thread-local direct-mapped PLE row cache (opt-in for low-RAM hosts; default off)
   AMD_ENGINE_PREFIX_CACHE_MB  L2 host-RAM prefix cache budget in MiB (see --prefix-cache-mb; 0 = off)
   PF_MAX_TOK           prompt tokens per prefill chunk, a multiple of 64 up to 2048 (1024);
                        2048 is faster on a long prompt and needs more VRAM
