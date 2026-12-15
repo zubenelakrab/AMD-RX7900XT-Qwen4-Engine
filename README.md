@@ -4,11 +4,22 @@
 
 A single-model Vulkan compute inference engine for **Qwen4-35B-A3B** (architecture `qwen4exp`, GGUF `IQ3_XXS` / `IQ2`–`IQ3` SC117 & `UD-IQ4_XS` quantizations) tuned specifically for the **AMD Radeon RX 7900 XT** (Navi 31, **84 Compute Units**, 20 GB GDDR6, 320-bit memory bus) on Linux with Mesa RADV.
 
-Fork of [Maggus407/AMD-Engine](https://github.com/Maggus407/AMD-Engine) incorporating the SC117 `IQ2`/`IQ3` kernel support from [jarojarojaro-jaro/7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx), extended with 84-CU RDNA 3 compute kernels, wave-aligned workgroup scheduling, hardware `v_fma_mix_f32` dequantization, lossless `W4+W12` hybrid verification, narrow-grid `s256x4` sparse decode, online EMA adaptive draft depth (`--spec-adaptive`), fused `IQ3_XXS`/`IQ3_S` prefill expert GEMMs (`gemm_expgu_iq3_*`), align-2 `WAHEAD` prefetching, zero-allocation PLE lookups, and automatic RX 7900 XT preset detection.
+Fork of [Maggus407/AMD-Engine](https://github.com/Maggus407/AMD-Engine) incorporating the SC117 `IQ2`/`IQ3` kernel support from [jarojarojaro-jaro/7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx), extended with 84-CU RDNA 3 compute kernels, wave-aligned workgroup scheduling, hardware `v_fma_mix_f32` dequantization, lossless `W4+W12` hybrid verification, narrow-grid `s256x4` sparse decode, online EMA adaptive draft depth (`--spec-adaptive`), fused `IQ3`/`IQ2` prefill expert GEMMs (`gemm_expgu_iq3_*`, `gemm_expgu_iq2_*`, covering 98.3% of `IQ3_XXS` routed experts), align-2 `WAHEAD` prefetching, zero-allocation PLE lookups, and automatic RX 7900 XT preset detection.
 
 ---
 
 ## Performance Summary (Radeon RX 7900 XT, 84 CUs, 20 GB VRAM)
+
+### Milestone Comparison (RX 7900 XT, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, 128K `Q8_0` KV)
+
+| Stage / Milestone | Key Lossless Additions | Decode (Gen / 9-Mean / Suffix Edits) | Prefill (Short / 11K / 22K) | Output Parity |
+| --- | --- | --- | --- | --- |
+| Upstream SC117 baseline | Stock 96-CU grids, W4 verify, unfused experts | ~235–288 tok/s | ~2,600–3,800 tok/s | Reference |
+| **84-CU `W4` Fork** (`50bd4eb`) | 84-CU exact wave-fit `RPG`, `v_fma_mix_f32` MoE, `hc_*_fast`, `mvd_*` | 297 / 367.9 / 478 tok/s *(265 W)* | ~920 / ~4,200 tok/s | 100% bit-exact (`0/2,400`) |
+| **`W4+W12` Hybrid** (`a444932`) | `MAX_COLS=12` zero-spill `v_pk_fma_f16`, zero-LDS GDN, batched MTP | 334.0 / 400.6 / 633.7 tok/s *(265 W)* | 924 / 4,207 tok/s | Bit-exact suffix, 1-ULP FMA |
+| **Serving Suite** (`1bea08e`) | `s256x4` (`cols≤4`), `--spec-adaptive`, `routed_tokens`, `CKPT=4096`, token-ID markers | **337.9 / 404.1 / 635.9 tok/s** *(265 W)* | 1,090 / 4,270 / 4,222 tok/s | **11 / 11 SHA-256 bit-exact** |
+| **Fused `IQ3` Prefill** (`675dacc`) | `gemm_expgu_iq3_{xxs,s}` (63% experts), align-2 `WAHEAD=1`, `AHEAD=2`, zero-alloc PLE | **340.8 tok/s live (≤128K)** / 646 tok/s edits | 1,151 / 4,409 / 4,356 tok/s | 8/8 bit-exact (`PF_EXP_GU=0`), F13 1-ULP |
+| **Current: Fused `IQ3 + IQ2` Prefill** | + `gemm_expgu_iq2_{s,xs,xxs}` & align-2 `WAHEAD` (**98.3% routed experts**, `0 spills`) | **~338–404 tok/s** / **647–654 tok/s edits** *(265 W)* | **1,173 / 4,499** *(pk 4,505)* **/ 4,435 tok/s** | **8/8 bit-exact (`PF_EXP_GU=0`)**, F13 1-ULP |
 
 Measured on Linux (Mesa RADV, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `engram-Q8_0` PLE shard, `131072` context, `Q8_0` KV cache, `--spec 3 --margins 0.5,1,2 --suffix hybrid:12 --draft-vocab q4x-pl`, `temperature=0`, `cache_prompt=false`, 2-run average, 100% deterministic outputs):
 
@@ -45,7 +56,7 @@ Extending the decode window to 12 columns (`MAX_COLS = 12`) with zero-spill `uve
 | `big_edit_nt` (large refactor with suffix reuse) | 478.0 tok/s | **639.1 tok/s** | **+33.7%** | **Bit-exact** |
 | **9-task mixed suite mean (`265 W`)** | 367.9 tok/s | **398.4 tok/s** | **+8.3%** | Full 8/8 MoE, 248K vocab |
 
-### Latest Lossless Serving & IQ3 Prefill Release (265 W Power Cap)
+### Latest Lossless Serving & Full `IQ3 + IQ2` Prefill Release (265 W Power Cap)
 
 #### 1. Narrow-Grid `s256x4`, `--spec-adaptive`, Prefill Tail Trim & Token-ID Delimiters (`a444932 → 1bea08e`, 3-Run Median A/B)
 
@@ -70,17 +81,23 @@ Measured on Linux (Mesa RADV, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `engram-Q8_0` PL
 
 *\*`long_8k` cold prefill measured in isolated cold-session A/B (`2,643.2 ms → 2,585.7 ms`); decode measured across 3-run median (`337.1` vs. `336.9 tok/s`).*
 
-#### 2. Fused `IQ3_XXS`/`IQ3_S` Prefill GEMM, Align-2 `WAHEAD` & Zero-Alloc PLE (Warm 2-Run A/B vs. `1bea08e`, 265 W)
+#### 2. Fused `IQ3 + IQ2` Prefill Expert GEMMs (98.3% of `IQ3_XXS` Experts), Align-2 `WAHEAD` & Zero-Alloc PLE (Warm 2-Run A/B, 265 W)
 
-Fusing `gate + up + SwiGLU` into single-pass WMMA kernels (`gemm_expgu_iq3_xxs`, `gemm_expgu_iq3_s`), replacing 40 byte loads with 3 align-2 vector loads + `WAHEAD=1` (`PF_EXP_WAHEAD=1`, `PF_EXP_AHEAD=2`, `192 VGPRs`, `0 spills`, `32,768 B LDS`), and eliminating per-head PLE heap allocations delivers consistent prefill gains across every prompt length:
+Inside `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, the 120 routed-expert tensors consist of `66 IQ3_S`, `10 IQ3_XXS`, `22 IQ2_S`, `11 IQ2_XXS`, `9 IQ2_XS`, `3 Q4_K`, and `2 IQ1_M`. Fusing `gate + up + SwiGLU` across all five `IQ3`/`IQ2` formats (`gemm_expgu_iq3_{xxs,s}`, `gemm_expgu_iq2_{s,xs,xxs}` — covering **118 / 120 = 98.3%** of routed experts), replacing `28–40` byte loads per tile with `2–5` align-2 vector loads + `WAHEAD=1` / `PF_EXP_AHEAD=2` (`192 VGPRs`, `0 spills`, `32,768 B LDS` on every kernel), and eliminating per-head PLE heap allocations accelerates prefill across every prompt length:
 
-| Configuration | Short/Med Prefill (`59–628` tok) | `med_2k` (`2,081` tok) | `long_8k` (`11,120` tok) | `long_20k` (`22,561` tok) | 8-Task Decode Mean | Parity vs. `1bea08e` |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Previous `1bea08e` baseline | +0.0% | 3,958.5 tok/s (`525.7 ms`) | 4,270.3 tok/s (`2,604 ms`) | 4,221.9 tok/s (`5,344 ms`) | 384.2 tok/s | Reference |
-| Align-2 + `WAHEAD=1` + zero-alloc PLE (`PF_EXP_GU=0`) | **+3.2%** | 4,014.5 tok/s (`+1.4%`) | 4,322.3 tok/s (`+1.2%`) | 4,273.8 tok/s (`+1.2%`) | 380.9 tok/s | **8 / 8 SHA-256 bit-exact** |
-| **Current default (`gemm_expgu_iq3_*` + `AHEAD=2` + `WAHEAD=1`)** | **+4.3%** | **4,074.2 tok/s (`+2.9%`, -15 ms)** | **4,402.9 tok/s (`+3.1%`, -79 ms)** | **4,349.9 tok/s (`+3.0%`, -157 ms)** | **388.8 tok/s (`+1.2%`)** | F13 1-ULP f16 *(matches upstream `IQ4_XS`)* |
+| Workload | `1bea08e` (Unfused IQ) | `675dacc` (`IQ3` Fused, 63%) | **Current (`IQ3 + IQ2` Fused, 98.3%)** | Step Delta (`vs. 675dacc`) | Cumulative Delta (`vs. 1bea08e`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `code` (77 tok, thinking) | 1,094.4 tok/s (`70.4 ms`) | 1,150.9 tok/s (`66.9 ms`) | **1,173.2 tok/s** (`65.6 ms`) | **+1.9%** | **+7.2%** |
+| `es` (59 tok, Spanish thinking) | 996.0 tok/s (`59.2 ms`) | 1,027.7 tok/s (`57.4 ms`) | **1,047.7 tok/s** (`56.3 ms`) | **+1.9%** | **+5.2%** |
+| `refactor` (317 tok, thinking) | 2,531.7 tok/s (`125.2 ms`) | 2,629.0 tok/s (`120.6 ms`) | **2,648.9 tok/s** (`119.7 ms`) | +0.8% | **+4.6%** |
+| `big_edit_nt` (528 tok, suffix edit) | 3,069.2 tok/s (`172.0 ms`) | 3,189.0 tok/s (`165.6 ms`) | **3,262.1 tok/s** (`161.9 ms`) | **+2.3%** | **+6.3%** |
+| `tail_pf` (628 tok, unaligned tail) | 3,432.7 tok/s (`182.9 ms`) | 3,550.4 tok/s (`176.9 ms`) | **3,628.5 tok/s** (`173.1 ms`) | **+2.2%** | **+5.7%** |
+| `med_2k` (2,081 tok, 1 full chunk) | 3,958.5 tok/s (`525.7 ms`) | 4,071.5 tok/s (`511.1 ms`) | **4,148.1 tok/s** (`501.7 ms`) | **+1.9%** | **+4.8%** (`-24.0 ms`) |
+| `long_8k` (11,120 tok, 5.4 chunks) | 4,270.3 tok/s (`2,604 ms`) | 4,409.2 tok/s (`2,522 ms`) | **4,499.0 tok/s** *(peak 4,504.8, `2,472 ms`)* | **+2.0%** | **+5.4%** (`-132.4 ms`) |
+| `long_20k` (22,561 tok, 10.8 chunks) | 4,221.9 tok/s (`5,344 ms`) | 4,356.1 tok/s (`5,179 ms`) | **4,435.4 tok/s** (`5,087 ms`) | **+1.8%** | **+5.1%** (`-257.1 ms`) |
 
-**Live 128K multi-turn serving validation** (`qwen4-huihui-swift-iq3-xxs`, `--ctx 131072`, RAM-streamed `--mmproj`, `265 W` cap): `39` consecutive requests scaling all the way to **`128,188` context tokens** (`97.8%` of 128K) processed **`3,585,268` prefill tokens at `4,095 tok/s` sustained** (`4,075 tok/s` live during a `122,953`-token re-prefill at `264 W` and `87 °C` junction), **`340.8 tok/s`** sustained global decode mean across `15,098` generated tokens, **`62.7%`** adaptive MTP acceptance, `18.38 / 19.98 GiB` VRAM usage, and **`0` failures**.
+- **Bit-exact non-fused verification (`PF_EXP_GU=0`)**: Align-2 `w16_iq3_*` and `w16_iq2_*` with `WAHEAD=1` / `PF_EXP_AHEAD=2` + zero-alloc PLE matched **8 / 8 SHA-256 bit-exact** against both `1bea08e` and `675dacc`. With fused `gemm_expgu_*` enabled (default), parity matches upstream F13 1-ULP f16 rounding (same as `gemm_expgu_iq4_xs`), max junction `87 °C` at `265 W`.
+- **Live 128K multi-turn serving validation** (`qwen4-huihui-swift-iq3-xxs`, `--ctx 131072`, RAM-streamed `--mmproj`, `265 W` cap): `77` consecutive requests on `675dacc` scaling up to **`128,188` context tokens** (`97.8%` of 128K) processed **`3.59M+` prefill tokens at `4,095 tok/s` sustained** (`340.8 tok/s` global decode mean, `62.7%` adaptive MTP acceptance, `87 °C` junction at `264 W`, `0` failures), and live validation on the `IQ3 + IQ2` build reached **`4,193 tok/s`** effective prefill across `18` requests with `0` failures and `18.47 / 19.98 GiB` VRAM.
 
 ---
 
@@ -127,7 +144,7 @@ Upstream kernel grid parameters were tuned for the 96-CU RX 7900 XTX (`192 WGs =
 - **Batched MTP Catch-Up & Draft**: When `n_catch >= 2` accepted columns catch up into `blk.40` (MTP), `mtp_in`, `eh_proj`, `hc_attn`, and `attn_append` execute in a single batched multi-column pass (`Batch::cols`) rather than sequential 1-column dispatches, paired with fused `kernels/mvr_q4_k_2048_gu.comp`.
 
 ### 7. Adaptive Speculation, Prefill Acceleration, Zero-Alloc PLE & Token-ID Delimiters
-- **Fused `IQ3_XXS`/`IQ3_S` prefill expert GEMMs (`gemm_expgu_iq3_xxs.comp`, `gemm_expgu_iq3_s.comp`) + align-2 `WAHEAD` (`w16_iq3_xxs.glsl`, `w16_iq3_s.glsl`)**: Fuses routed `gate + up + SwiGLU` into a single WMMA pass (eliminating 40 GEMMs, 40 `swiglu_pack16` dispatches, and ~2.56 GiB of intermediate VRAM traffic per 2,048-token chunk), replaces 40 byte loads per 64-weight tile with 3 align-2 vector loads (`W16`/`W64A2`/`W128A2`), and enables `PF_EXP_AHEAD=2` + `PF_EXP_WAHEAD=1` in `--rx7900xt` (`192 VGPRs`, `0 spills`, `32,768 B LDS`). Set `PF_EXP_GU=0` for strict non-fused bit-identity (`8 / 8` SHA-256 verified).
+- **Fused `IQ3`/`IQ2` prefill expert GEMMs (`gemm_expgu_iq3_{xxs,s}.comp`, `gemm_expgu_iq2_{s,xs,xxs}.comp`) + align-2 `WAHEAD` (`w16_iq3_*.glsl`, `w16_iq2_*.glsl`)**: Fuses routed `gate + up + SwiGLU` into a single WMMA pass across **118 / 120 (98.3%)** of the routed expert tensors in `IQ3_XXS` (eliminating separate `gate`/`up` GEMMs, `swiglu_pack16` dispatches, and ~2.56 GiB of intermediate VRAM traffic per 2,048-token chunk), replaces `28–40` byte loads per 64-weight tile with `2–5` align-2 vector loads (`W16`/`W64A2`/`W128A2`), and enables `PF_EXP_AHEAD=2` + `PF_EXP_WAHEAD=1` in `--rx7900xt` (`192 VGPRs`, `0 spills`, `32,768 B LDS` on every kernel). Set `PF_EXP_GU=0` for strict non-fused bit-identity (`8 / 8` SHA-256 verified).
 - **Zero-allocation PLE lookups + opt-in row cache (`crates/model/src/ple.rs`, `crates/engine/src/spec/generate.rs`)**: `View::dequant_rows_into` and `ple::embedding_into` eliminate 16 per-head `Vec<f32>` heap allocations per token across parallel prefill (`par_chunks_exact_mut`) and decode rounds. An optional lock-free thread-local direct-mapped cache (`AMD_ENGINE_PLE_CACHE=1`, off by default) is available for 16 GB RAM hosts where the PLE table faults from SSD.
 - **Online EMA adaptive draft depth (`--spec-adaptive` / `AMD_ENGINE_SPEC_ADAPTIVE=1`)**: Tracks per-position acceptance via an exponential moving average (`crates/engine/src/spec/adaptive.rs`), cutting low-acceptance draft positions and periodically probing to recover when text predictability rises (100% lossless; reduces rounds on harder reasoning/non-English prompts by 2–4% while preserving exact outputs).
 - **Prefill padded-expert trim (`routed_tokens`)**: Trims MoE routing, SwiGLU, and routed expert work on padding tokens in partial prefill tail chunks (`crates/engine/src/decode/prefill/{layout,moe,run}.rs`), accelerating short/unaligned prompt prefill by `+3.7%` to `+17.9%`.
@@ -153,7 +170,8 @@ Every optimization was validated against the CPU f64 reference implementation an
 | `mtp::mtp_vs_reference` | 43 catch-up positions + chained drafts | **PASS** (43/43 greedy equal, rel-L2 `4.0e-5`) |
 | `window::window_vs_steps` | 2,400 tokens, 1,423 windows, 3,633 columns vs. plain step decoding | **PASS (`0 / 2,400` differing positions — 100% bit-exact)** |
 | Workspace CPU & HTTP tests | 37 engine (`spec::adaptive::*`, `tail_sort_fits_dense_scratch`), 16 server lib, 22 scripted HTTP (`literal_tags_in_generated_tokens`, `tool_call_inside_a_round`, `images`), 11 crate tests | **PASS (`86 / 86`, 0 GPU required)** |
-| End-to-end A/B parity | 11 workloads vs. `a444932` (`1bea08e`) + 8 prefill/decode workloads vs. `1bea08e` (`PF_EXP_GU=0`) | **PASS (`11 / 11` & `8 / 8` SHA-256 bit-exact)** |
+| End-to-end A/B parity | 11 workloads vs. `a444932` (`1bea08e`) + 8 prefill/decode workloads for `IQ3` & `IQ2` align-2/`WAHEAD` (`PF_EXP_GU=0`) | **PASS (`11 / 11` & `8 / 8` SHA-256 bit-exact)** |
+| Offline RADV/ACO `shaderstats` | All 10 fused & non-fused `IQ3`/`IQ2` prefill GEMM kernels (`RADV_FORCE_FAMILY=navi31`, `AHEAD=2`, `WAHEAD=1`) | **PASS (`192 VGPRs`, `0 spills`, `32,768 B LDS`)** |
 
 ---
 
