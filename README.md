@@ -1,6 +1,7 @@
 # AMD-RX7900XT-Qwen4-Engine
 
-<img width="1197" height="554" alt="image" src="https://github.com/user-attachments/assets/7d33e9c1-6c8a-43c1-92be-ec2b568c6ac9" />
+<img width="1154" height="504" alt="image" src="https://github.com/user-attachments/assets/0aeac092-4fee-4149-8fff-6b5c261bd55e" />
+
 
 A single-model Vulkan compute inference engine for **Qwen4-35B-A3B** (architecture `qwen4exp`, GGUF `IQ3_XXS` / `IQ2`–`IQ3` SC117 & `UD-IQ4_XS` quantizations) tuned specifically for the **AMD Radeon RX 7900 XT** (Navi 31, **84 Compute Units**, 20 GB GDDR6, 320-bit memory bus) on Linux with Mesa RADV.
 
