@@ -306,7 +306,12 @@ pub fn generate_in(
         };
         let match_k = proposal.as_ref().map_or(0, |p| p.k.min(u8::MAX as usize) as u8);
         let dpol = cfg.suffix.map_or(cfg.depth, |p| p.depth(region, cfg.depth));
-        let cap = dpol.drafts().min(left - 1).min(room - 1);
+        let mut cap = dpol.drafts().min(left - 1).min(room - 1);
+        // Online EMA cap (Stats::adapt): stop asking for MTP drafts whose positions barely survive;
+        // suffix proposals keep their own W12 length, gated by the policy's minimum.
+        if dpol.is_adaptive() && proposal.is_none() {
+            cap = cap.min(st.adapt.cap(cap));
+        }
         let depth = history.as_ref().map_or(cap, |h| h.limit(cap));
         let pr = Probe::start(dec);
         // with a proposal the MTP cache still takes this position's cell (and the last window's
@@ -396,6 +401,9 @@ pub fn generate_in(
         }
         for n in &mut st.accepted_at[..v.confirmed] {
             *n += 1;
+        }
+        if cfg.depth.is_adaptive() && source == DraftSource::Mtp {
+            st.adapt.observe(v.taken.len().min(depth), v.confirmed);
         }
         // the shortlist is still the one the drafts came from: the ring takes new tokens below
         let short_miss = source == DraftSource::Mtp

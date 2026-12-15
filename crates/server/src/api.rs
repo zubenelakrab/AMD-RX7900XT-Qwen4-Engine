@@ -147,18 +147,12 @@ impl App {
         })
     }
 
-    /// The text bytes of produced tokens (nothing from an end-of-generation token on).
-    fn bytes(&self, toks: &[u32]) -> Vec<u8> {
-        let mut b = Vec::new();
-        for &t in toks {
-            if self.eog.contains(&t) {
-                break;
-            }
-            if !self.hidden.get(t as usize).copied().unwrap_or(true) {
-                b.extend(self.tok.token_bytes(t));
-            }
-        }
-        b
+    /// Keep token boundaries through chat parsing, including speculative groups.
+    fn visible<'a>(&'a self, toks: &'a [u32]) -> impl Iterator<Item = u32> + 'a {
+        toks.iter()
+            .copied()
+            .take_while(|t| !self.eog.contains(t))
+            .filter(|&t| !self.hidden.get(t as usize).copied().unwrap_or(true))
     }
 }
 

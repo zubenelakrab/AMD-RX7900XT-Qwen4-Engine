@@ -297,13 +297,19 @@ fn serve(
         } else {
             spec::Config::PARK
         };
+        let ckpt_every_cfg = std::env::var("AMD_ENGINE_CKPT_EVERY")
+            .or_else(|_| std::env::var("CKPT_EVERY"))
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 256)
+            .unwrap_or(spec::Config::CKPT_EVERY);
         let (session, ckpt_every, ckpt_gen, park) = if req.cache_prompt {
             if opt.prefix_cache_mb > 0 {
                 sess.set_pin_prefix(req.pin_prefix);
             }
             (
                 &mut sess,
-                spec::Config::CKPT_EVERY,
+                ckpt_every_cfg,
                 spec::Config::CKPT_GEN,
                 park_slots,
             )

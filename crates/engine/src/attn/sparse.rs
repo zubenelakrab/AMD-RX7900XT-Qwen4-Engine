@@ -37,6 +37,9 @@ impl AttnKernels {
         for k in self.ring.take().into_iter().flatten().flatten() {
             gpu.destroy_kernel(k);
         }
+        if let Some(k) = self.ring_sparse_decode.take() {
+            gpu.destroy_kernel(k);
+        }
         if hot != 0 {
             let form = |name: &'static str, spv: &'static [u8], s: &[u32]| -> Result<[Kernel; 2]> {
                 Ok([
@@ -48,8 +51,16 @@ impl AttnKernels {
             let sparse = form(
                 "attn_sparse",
                 kernels::ATTN_SPARSE,
-                &[slots, super::record::sparse_ahead()],
+                &[slots, super::record::sparse_ahead(), 64],
             )?;
+            if self.sparse_decode.is_some() {
+                self.ring_sparse_decode = Some(gpu.kernel(
+                    "attn_sparse",
+                    kernels::ATTN_SPARSE,
+                    32,
+                    &[1, hot, slots, super::record::sparse_ahead(), 256],
+                )?);
+            }
             // built without a slot cache too (never recorded then)
             let promote = form(
                 "attn_promote",
@@ -99,6 +110,20 @@ impl AttnKernels {
     /// `attn_sparse`, as [`AttnKernels::prep_k`].
     pub(crate) fn sparse_k(&self, q8: bool) -> &Kernel {
         self.form(1, q8)
+    }
+
+    /// Decode Q8 sparse attention kernel (`ATTN_SPARSE_WG=256` when enabled, else [`Self::sparse_k`]).
+    pub(crate) fn sparse_decode_k(&self, q8: bool) -> &Kernel {
+        if q8 {
+            if self.ring.is_some() && !self.shallow() {
+                if let Some(k) = &self.ring_sparse_decode {
+                    return k;
+                }
+            } else if let Some(k) = &self.sparse_decode {
+                return k;
+            }
+        }
+        self.sparse_k(q8)
     }
 
     /// [`AttnKernels::record_topk`] for the caches served: while shallow, `attn_topk` over score arrays
@@ -174,8 +199,15 @@ impl AttnKernels {
         part: u64,
         cols: u32,
     ) {
+        // s256x4 (8 waves/WG) raises occupancy on narrow decode grids (cols <= 4); wide suffix
+        // verify windows (cols >= 5) already saturate 84 CUs at WG=64 without 4x K/V re-reads.
+        let k = if cols <= 4 {
+            self.sparse_decode_k(q8)
+        } else {
+            self.sparse_k(q8)
+        };
         r.dispatch(
-            self.sparse_k(q8),
+            k,
             [N_CHUNKS, 2 * cols, 1],
             &SparseArgs {
                 step,
@@ -298,6 +330,8 @@ impl AttnKernels {
         for k in ring
             .chain(self.prep)
             .chain(self.sparse)
+            .chain(self.sparse_decode)
+            .chain(self.ring_sparse_decode)
             .chain(one)
             .chain(win)
             .chain(sliced)

@@ -52,6 +52,9 @@ pub struct Stats {
     /// (TODO C3; included in `rounds`, `drafted`, `accepted`).
     pub suffix_rounds: usize,
     pub suffix_accepted: usize,
+    /// What the generation has measured of its draft positions' acceptance, and the depth cap it
+    /// follows (only read with an adaptive [`Depth`], where it cannot change the tokens).
+    pub adapt: Ctrl,
     /// Every round and plain step of the generation phase, with [`Config::round_log`] (TODO B6).
     pub log: Vec<RoundLog>,
 }

@@ -17,6 +17,11 @@ pub enum Depth {
     /// Three drafts with the same rule one stage further (TODO S2): draft 2 is verified when the margins
     /// of drafts 1 and 2 reach `m1`, `m2`; draft 3 when, in addition, draft 3's reaches `m3`.
     Margins3([f32; 3]),
+    /// [`Depth::Margins`] with the online cap of [`Ctrl`]: a position whose measured acceptance falls
+    /// under its floor stops being drafted. Same tokens either way; only the cost follows.
+    MarginsA([f32; 2]),
+    /// [`Depth::Margins3`] with the same online cap.
+    Margins3A([f32; 3]),
     /// General `k` drafts (2 ..= `MAX_COLS - 1`) gated by per-draft logit margins.
     MarginsN(usize, [f32; MAX_COLS - 1]),
 }
@@ -52,8 +57,8 @@ impl Depth {
         match self {
             Depth::Off => 0,
             Depth::Fixed(n) => n,
-            Depth::Margins(_) => 2,
-            Depth::Margins3(_) => 3,
+            Depth::Margins(_) | Depth::MarginsA(_) => 2,
+            Depth::Margins3(_) | Depth::Margins3A(_) => 3,
             Depth::MarginsN(k, _) => k,
         }
     }
@@ -61,19 +66,36 @@ impl Depth {
     /// The margin thresholds, if any (one per draft).
     pub fn margins(self) -> Option<Vec<f32>> {
         match self {
-            Depth::Margins(m) => Some(m.to_vec()),
-            Depth::Margins3(m) => Some(m.to_vec()),
+            Depth::Margins(m) | Depth::MarginsA(m) => Some(m.to_vec()),
+            Depth::Margins3(m) | Depth::Margins3A(m) => Some(m.to_vec()),
             Depth::MarginsN(k, m) => Some(m[..k].to_vec()),
             _ => None,
         }
+    }
+
+    /// The policy with the online depth cap ([`Ctrl`]) turned on, or off again (`false`); the plain
+    /// policies are returned as they are.
+    pub fn adaptive(self, on: bool) -> Depth {
+        match (self, on) {
+            (Depth::Margins(m), true) => Depth::MarginsA(m),
+            (Depth::Margins3(m), true) => Depth::Margins3A(m),
+            (Depth::MarginsA(m), false) => Depth::Margins(m),
+            (Depth::Margins3A(m), false) => Depth::Margins3(m),
+            (d, _) => d,
+        }
+    }
+
+    /// Whether the online cap decides how deep a round drafts on top of the margins.
+    pub fn is_adaptive(self) -> bool {
+        matches!(self, Depth::MarginsA(_) | Depth::Margins3A(_))
     }
 
     /// Drafts of this round to verify, given the margins of the drafts made (as many as were made:
     /// fewer than [`Depth::drafts`] near the end of the generation or the context).
     pub fn verify(self, margins: &[f32]) -> usize {
         let t: &[f32] = match &self {
-            Depth::Margins(t) => t,
-            Depth::Margins3(t) => t,
+            Depth::Margins(t) | Depth::MarginsA(t) => t,
+            Depth::Margins3(t) | Depth::Margins3A(t) => t,
             Depth::MarginsN(k, t) => &t[..*k],
             _ => return margins.len(),
         };

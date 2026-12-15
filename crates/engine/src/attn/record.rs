@@ -21,6 +21,10 @@ pub struct AttnKernels {
     /// above 131072) as a top-k per slice of 32,768 blocks and a merge. Consumes the score array.
     pub(crate) topk_sliced: [Kernel; 2],
     pub(crate) sparse: [Kernel; 2],
+    /// Optional dedicated Q8 decode sparse kernel (`ATTN_SPARSE_WG=256`: 8 waves = 4 wave-pairs × 2
+    /// Q-heads each, bit-identical reduction order; prefill & F16 stay on `WG=64`).
+    pub(crate) sparse_decode: Option<Kernel>,
+    pub(crate) ring_sparse_decode: Option<Kernel>,
     pub(crate) combine: Kernel,
     /// `ATTN_XP=1` (TODO K4): `topk` / `combine` are the first forms (`kernels/xp_attn_*.comp`), the same
     /// bits (`--test attn attn_xp_same_bits`); only the time differs.
@@ -59,6 +63,18 @@ pub const SCORE_MM_COLS: u32 = 64;
 
 /// Step-buffer word that holds the position of the token being decoded.
 pub const STEP_POS: u64 = 0;
+
+/// Workgroup size for Q8 sparse decode (`ATTN_SPARSE_WG` = 64 or 256; default 64).
+/// `256` splits the 8 Q-heads across 4 wave-pairs (2 heads/pair in phase 1, 1 head/wave in phases 2-3),
+/// matching upstream's `s256x4` layout while keeping wide `W32V4`/`W32V2` K/V loads.
+pub fn sparse_decode_wg() -> u32 {
+    static WG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *WG.get_or_init(|| match std::env::var("ATTN_SPARSE_WG").as_deref() {
+        Err(_) | Ok("64") => 64,
+        Ok("256") => 256,
+        Ok(v) => panic!("ATTN_SPARSE_WG = {v} (expected 64 or 256)"),
+    })
+}
 
 /// Cells whose V loads `attn_sparse` issues together in its phase 3 (`ATTN_SPARSE_AHEAD` = 0, 2 or 4;
 /// TODO F29). 0 = a cell's loads when the cell is accumulated.
@@ -128,10 +144,28 @@ impl AttnKernels {
                 gpu.kernel("attn_topk_wide1", kernels::ATTN_TOPK_WIDE1, 32, &[])?,
                 gpu.kernel("attn_topk_wide2", kernels::ATTN_TOPK_WIDE2, 32, &[])?,
             ],
-            sparse: [
-                gpu.kernel(sname, sspv, 32, &[0, 0, 0, sparse_ahead()])?,
-                gpu.kernel(sname, sspv, 32, &[1, 0, 0, sparse_ahead()])?,
-            ],
+            sparse: if xp_sparse {
+                [
+                    gpu.kernel(sname, sspv, 32, &[0, 0, 0, sparse_ahead()])?,
+                    gpu.kernel(sname, sspv, 32, &[1, 0, 0, sparse_ahead()])?,
+                ]
+            } else {
+                [
+                    gpu.kernel(sname, sspv, 32, &[0, 0, 0, sparse_ahead(), 64])?,
+                    gpu.kernel(sname, sspv, 32, &[1, 0, 0, sparse_ahead(), 64])?,
+                ]
+            },
+            sparse_decode: if !xp_sparse && sparse_decode_wg() == 256 {
+                Some(gpu.kernel(
+                    "attn_sparse",
+                    kernels::ATTN_SPARSE,
+                    32,
+                    &[1, 0, 0, sparse_ahead(), 256],
+                )?)
+            } else {
+                None
+            },
+            ring_sparse_decode: None,
             combine,
             xp,
             xp_sparse,

@@ -39,7 +39,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 fn apply_rx7900xt_preset() {
-    const DEFAULTS: [(&str, &str); 36] = [
+    const DEFAULTS: [(&str, &str); 37] = [
         ("AMD_ENGINE_MVR_IQ_FAST", "1"),
         ("AMD_ENGINE_MVR_IQ_FUSED_GU", "1"),
         ("AMD_ENGINE_MVR_IQ_DEDUP", "1"),
@@ -73,6 +73,7 @@ fn apply_rx7900xt_preset() {
         ("AMD_ENGINE_DENSE_VLPR", "1"),
         ("AMD_ENGINE_MV_DECODE_ONCE", "1"),
         ("ATTN_SPARSE_AHEAD", "4"),
+        ("ATTN_SPARSE_WG", "256"),
         ("AMD_ENGINE_ADAPT_MTP", "1"),
         ("AMD_ENGINE_PLE_POPULATE", "1"),
         ("PF_MAX_TOK", "2048"),
@@ -322,6 +323,14 @@ fn main() {
         }
         p.call_depth = Some(engine::spec::Depth::Margins3([a, b, c]));
     }
+    let spec_adaptive = a.iter().any(|x| x == "--spec-adaptive")
+        || std::env::var("AMD_ENGINE_SPEC_ADAPTIVE").as_deref() == Ok("1");
+    if spec_adaptive {
+        opt.depth = opt.depth.adaptive(true);
+        if let Some(p) = opt.suffix.as_mut() {
+            p.call_depth = p.call_depth.map(|d| d.adaptive(true));
+        }
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let loaded = Arc::new(AtomicBool::new(false));
     let mut app =
@@ -343,6 +352,8 @@ fn main() {
         "mtp_block": mtp.name(),
         "kv": if opt.kv_q8 { "q8_0" } else { "f16" },
         "spec_depth": opt.depth.drafts(),
+        "spec_adaptive": opt.depth.is_adaptive(),
+        "sparse_decode_wg": engine::attn::sparse_decode_wg(),
         "margins": opt.depth.margins(),
         "suffix": opt.suffix.map(|p| p.min_k),
         "call_margins": opt.suffix.and_then(|p| p.call_depth).and_then(|d| d.margins()),

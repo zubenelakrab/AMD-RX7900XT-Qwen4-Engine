@@ -32,7 +32,9 @@ Model and endpoint
 
 Generation (the defaults are the measured configuration)
   --kv q8|f16          format of the K/V cache (q8 above a context of 65536, f16 at 65536)
-  --spec N             draft tokens per round, 0 to 3 (2)
+  --spec N             draft tokens per round, 0 to 11 (2)
+  --spec-adaptive      cap each MTP draft position by its measured EMA acceptance, probing to recover
+                       (100% lossless; cannot change produced tokens, only reduces wasted drafts)
   --margins A,B[,C]    acceptance margins of the drafts (0.5,1); --no-margins: none
   --call-margins A,B,C inside tool calls: 3 MTP drafts verified by these margins (0.5,1,2 with --suffix
                        auto); --no-call-margins: the --spec / --margins policy there too
@@ -53,6 +55,9 @@ Environment
   AMD_ENGINE_DRAFT_VOCAB  draft shortlist source (see --draft-vocab; unset = stock)
   AMD_ENGINE_SUFFIX    default when --suffix and --no-suffix are absent (auto)
   AMD_ENGINE_ADAPT_MTP 1 = shorten gated MTP3 on low first-draft acceptance (default off)
+  AMD_ENGINE_SPEC_ADAPTIVE  1 = enable --spec-adaptive online EMA depth cap (default off)
+  AMD_ENGINE_CKPT_EVERY  prompt checkpoint interval in tokens (default 2048; CKPT_EVERY alias)
+  ATTN_SPARSE_WG       Q8 sparse decode workgroup width: 64 or 256 (s256x4 for cols <= 4; 256 on --rx7900xt)
   AMD_ENGINE_PREFIX_CACHE_MB  L2 host-RAM prefix cache budget in MiB (see --prefix-cache-mb; 0 = off)
   PF_MAX_TOK           prompt tokens per prefill chunk, a multiple of 64 up to 2048 (1024);
                        2048 is faster on a long prompt and needs more VRAM
@@ -84,10 +89,11 @@ const VALUES: [&str; 20] = [
     "--device",
 ];
 /// Options without one.
-const FLAGS: [&str; 6] = [
+const FLAGS: [&str; 7] = [
     "--no-margins",
     "--no-suffix",
     "--no-call-margins",
+    "--spec-adaptive",
     "--list-devices",
     "--rx7900xt",
     "--no-rx7900xt",

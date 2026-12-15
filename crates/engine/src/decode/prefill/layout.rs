@@ -267,3 +267,22 @@ pub(super) fn ple_s(base: u64, t: u64) -> (PleS, u64) {
     };
     (s, b.0 - base)
 }
+
+// Both stable sorts scan 16 slots at a time. Only the dense products need
+// a 64-column tile. Keep at most one dummy token after the real hits.
+pub(super) fn routed_tokens(real: u32) -> u32 {
+    real.next_multiple_of(16 / N_USED)
+}
+
+#[test]
+fn tail_sort_fits_dense_scratch() {
+    for real in 1..=4096u32 {
+        let n = routed_tokens(real);
+        assert!(n == real || n == real + 1);
+        assert!((n * N_USED).is_multiple_of(16));
+        let padded = real.next_multiple_of(64);
+        assert_eq!(gemm::pad(n), padded);
+        assert!(max_pairs(n) <= max_pairs(padded));
+        assert!(max_items(n) <= max_items(padded));
+    }
+}
