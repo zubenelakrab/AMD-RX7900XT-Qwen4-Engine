@@ -5,7 +5,7 @@
 
 A single-model Vulkan compute inference engine for **Qwen4-35B-A3B** (architecture `qwen4exp`, GGUF `IQ3_XXS` / `IQ2`–`IQ3` SC117 & `UD-IQ4_XS` quantizations) tuned specifically for the **AMD Radeon RX 7900 XT** (Navi 31, **84 Compute Units**, 20 GB GDDR6, 320-bit memory bus) on Linux with Mesa RADV.
 
-Fork of [Maggus407/AMD-Engine](https://github.com/Maggus407/AMD-Engine) incorporating the SC117 `IQ2`/`IQ3` kernel support from [jarojarojaro-jaro/7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx), extended with 84-CU RDNA 3 compute kernels, wave-aligned workgroup scheduling, hardware `v_fma_mix_f32` dequantization, lossless `W4+W12` hybrid verification, narrow-grid `s256x4` sparse decode, online EMA adaptive draft depth (`--spec-adaptive` with general `MarginsNA` and cost-aware `W4→W5` cliff gating), lossless `DraftBridge` MTP-to-suffix bridging (`--draft-bridge`, `arXiv:2612.23924`), fused `IQ3`/`IQ2` prefill expert GEMMs (`gemm_expgu_iq3_*`, `gemm_expgu_iq2_*`, covering 98.3% of `IQ3_XXS` routed experts), align-2 `WAHEAD` prefetching, zero-allocation PLE lookups, and automatic RX 7900 XT preset detection.
+Fork of [Maggus407/AMD-Engine](https://github.com/Maggus407/AMD-Engine) incorporating the SC117 `IQ2`/`IQ3` kernel support from [jarojarojaro-jaro/7900-xtx](https://github.com/jarojarojaro-jaro/7900-xtx), extended with 84-CU RDNA 3 compute kernels, wave-aligned workgroup scheduling, hardware `v_fma_mix_f32` dequantization, lossless `W4+W12` hybrid verification, narrow-grid `s256x4` sparse decode, online EMA adaptive draft depth (`--spec-adaptive` with general `MarginsNA` and cost-aware `W4→W5` cliff gating), lossless `DraftBridge` MTP-to-suffix bridging (`--draft-bridge`, `arXiv:2612.23924`), fused `IQ3`/`IQ2` prefill expert GEMMs (`gemm_expgu_iq3_*`, `gemm_expgu_iq2_*`, covering 98.3% of `IQ3_XXS` routed experts), align-2 `WAHEAD` prefetching, zero-allocation PLE lookups, a native Vulkan **`DFlash2` parallel block-diffusion drafter** (`--dflash2`, 7 parallel drafts in `0.95 ms`) with wide-K zero-spill kernels, WMMA GEMM prefill/restore injection, coupled linear context-aware EV stopping, zero-overhead hybrid `DFlash2 ↔ MTP4` routing, multilingual+code 40K shortlist (`--draft-vocab bpe-code`), and automatic RX 7900 XT preset detection.
 
 ---
 
@@ -21,7 +21,8 @@ Fork of [Maggus407/AMD-Engine](https://github.com/Maggus407/AMD-Engine) incorpor
 | **Serving Suite** (`1bea08e`) | `s256x4` (`cols≤4`), `--spec-adaptive`, `routed_tokens`, `CKPT=4096`, token-ID markers | **337.9 / 404.1 / 635.9 tok/s** *(265 W)* | 1,090 / 4,270 / 4,222 tok/s | **11 / 11 SHA-256 bit-exact** |
 | **Fused `IQ3` Prefill** (`675dacc`) | `gemm_expgu_iq3_{xxs,s}` (63% experts), align-2 `WAHEAD=1`, `AHEAD=2`, zero-alloc PLE | **340.8 tok/s live (≤128K)** / 646 tok/s edits | 1,151 / 4,409 / 4,356 tok/s | 8/8 bit-exact (`PF_EXP_GU=0`), F13 1-ULP |
 | **Fused `IQ3 + IQ2` Prefill** (`c8d02f8`) | + `gemm_expgu_iq2_{s,xs,xxs}` & align-2 `WAHEAD` (**98.3% routed experts**, `0 spills`) | 315.7 / 393.7 / 509.3 tok/s *(13-task A/B/A)* | **1,173 / 4,499** *(pk 4,505)* **/ 4,435 tok/s** | **8/8 bit-exact (`PF_EXP_GU=0`)**, F13 1-ULP |
-| **Current: `DraftBridge` + Cost-Aware `Spec4`** | + `--draft-bridge` (`arXiv:2612.23924`, prompt-anchored gap), `MarginsNA`, `W4→W5` cliff guard | **318.9 / 401.6 / 525.4 tok/s** *(+2.01% geomean, +7.6% JSON, +6.4% edits)* | **4,162–4,499 tok/s** | **13/13 Intel PASS**, 100% exact on `W≤4`, F16-pack on `W5..W12` |
+| **`DraftBridge` + Cost-Aware `Spec4`** (`4b3c38a`) | + `--draft-bridge` (`arXiv:2612.23924`, prompt-anchored gap), `MarginsNA`, `W4→W5` cliff guard | 318.9 / 401.6 / 525.4 tok/s *(+2.01% geomean, +7.6% JSON, +6.4% edits)* | 4,162–4,499 tok/s | **13/13 Intel PASS**, exact on `W≤4`, F16-pack on `W5..W12` |
+| **Current: `DFlash2` Hybrid + WMMA Prefill** (`fedb07c`) | + `--dflash2` (13 `wave32` shaders, `0.95 ms` / 7 drafts), `mvd_q{4,6}_k_wide`, WMMA prefill/restore, coupled linear EV, hybrid `DFlash2 ↔ MTP4` router, `bpe-code` 40K shortlist | **322.3 / 407.8 / 536.8 tok/s** *(+2.41% vs `4b3c38a`, +4.47% vs `c8d02f8`; math +25.9%, live 94.6K–124.3K **319.7 tok/s**)* | **4,316–4,499 tok/s** *(46K `4,404`, 92K `4,316`)* | **13/13 Intel PASS**, **9/13 SHA-256 Exact**, lossless verification |
 
 Measured on Linux (Mesa RADV, `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `engram-Q8_0` PLE shard, `131072` context, `Q8_0` KV cache, `--spec 3 --margins 0.5,1,2 --suffix hybrid:12 --draft-vocab q4x-pl`, `temperature=0`, `cache_prompt=false`, 2-run average, 100% deterministic outputs):
 
@@ -126,6 +127,33 @@ Measured in hot-PLE-cache interleaved A/B/A (`prod#1 → candidate → prod#2`, 
 
 - **Live agentic validation** (`qwen4-huihui-swift-iq3-xxs`, 42-minute multi-turn tool-calling session up to `51,876` context tokens): `34` consecutive requests, `0` failures, **`13,920` predicted tokens at `292.5 tok/s` sustained** (peaking at **`325.3 tok/s` / `3.58 tok/round`** across 12 turns at 52K context, `91.3%` prefix cache hit rate, median round `8.24 ms`, `DraftBridge` averaging `+3.78` extra accepted tokens per bridged round).
 
+#### 4. `DFlash2` Parallel Block-Diffusion Drafter, WMMA Prefill & Hybrid `DFlash2 ↔ MTP4` (`scripts/phase_gate_bench.py` & `scripts/long_ctx_gate.py`, Interleaved A/B/A, 265 W)
+
+Measured in hot-PLE-cache interleaved A/B/A (`prod#1 → dflash2_v2_hybrid → prod#2`, max client-vs-server HTTP wall-clock gap `0.52%`, max junction `85 °C`, `18.29 GiB` VRAM at 128K ctx = `+288 MiB` for DFlash2 weights+rings+scratch) comparing Phase 1 Production (`4b3c38a`: `--spec 4 --margins 0.5,1,2,3.5 --spec-adaptive --suffix auto --draft-bridge --draft-vocab q4x-pl`) against Phase 2 (`fedb07c`: `--spec 7 --dflash2 Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf --suffix auto --draft-bridge --draft-vocab bpe-code`):
+
+| Task | Category | Tokens | Phase 1 (`4b3c38a`) | **Phase 2 (`DFlash2 Hybrid`)** | Delta | tok/rnd | Functional Gate | Parity | DF2 (R / Acc) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| `math_think` | pure gen | 418 | 416.9 tok/s | **525.0 tok/s** | **+25.9%** | 6.33 | PASS (`6678.8`) | **SHA-256 Exact** | 66 / 351 |
+| `multi_turn_edit` | edit/bridge | 374 | 549.5 tok/s | **610.3 tok/s** | **+11.1%** | 9.84 | PASS (`AST+timeout_ms`) | **SHA-256 Exact** | 17 / 117 |
+| `json_extract_bridge` | edit/bridge | 341 | 432.9 tok/s | **479.0 tok/s** | **+10.7%** | 6.96 | PASS (`JSON 6/6`) | **SHA-256 Exact** | 38 / 259 |
+| `logic_think` | pure gen | 234 | 329.1 tok/s | **356.8 tok/s** | **+8.4%** | 3.34 | PASS (`4/4 pairings`) | **SHA-256 Exact** | 70 / 164 |
+| `code_refactor_bridge` | edit/bridge | 372 | 538.4 tok/s | **567.5 tok/s** | **+5.4%** | 9.54 | PASS (`Rust ok`) | **SHA-256 Exact** | 12 / 75 |
+| `code_algo` | pure gen | 458 | 392.9 tok/s | **405.8 tok/s** | **+3.3%** | 4.63 | PASS (`AST+exec`) | `W5+` FP16-tie | 95 / 345 |
+| `code_edit_bridge` | edit/bridge | 459 | 542.7 tok/s | 539.5 tok/s | -0.6% | 9.18 | PASS (`AST+exec`, `216.0`) | **SHA-256 Exact** | 18 / 106 |
+| `stoch_t06` (`t=0.6`) | pure gen | 340 | 277.5 tok/s | 273.9 tok/s | -1.3% | 2.14 | PASS (`dup=0.0`) | **SHA-256 Exact** | 0 / 0 *(MTP4)* |
+| `es_tech` | pure gen | 360 | 260.2 tok/s | 252.2 tok/s | -3.1% | 2.03 | PASS (`dup=0.0`) | `W5+` FP16-tie | 176 / 183 |
+| `long_ctx_8k` | edit/bridge | 197 | 500.6 tok/s | 479.6 tok/s | -4.2% | 6.35 | PASS (`8K needle+fn`) | **SHA-256 Exact** | 19 / 47 |
+| `tool_call_bridge` | edit/bridge | 618 | 586.6 tok/s | 557.6 tok/s | -4.9% | 8.96 | PASS (`tool_call ok`) | **SHA-256 Exact** | 23 / 68 |
+| `prose_novel` | pure gen | 360 | 242.9 tok/s | 226.2 tok/s | -6.9% | 1.76 | PASS (`dup=0.0`) | `W5+` FP16-tie | 205 / 155 |
+| `repeat_trap` | pure gen | 370 | 328.6 tok/s | 303.8 tok/s | -7.5% | 2.72 | PASS (`1..15`) | `W5+` FP16-tie | 135 / 231 |
+| **Pure Generation Geomean (7 tasks)** | — | — | 315.4 tok/s | **322.3 tok/s** | **+2.16%** | — | **7 / 7 PASS** | — | — |
+| **Edit / Bridge / Extract Geomean (6 tasks)** | — | — | 522.8 tok/s | **536.8 tok/s** | **+2.69%** | — | **6 / 6 PASS** | **6 / 6 Exact** | — |
+| **Overall 13-Task Geomean** | — | — | 398.3 tok/s | **407.8 tok/s** | **+2.41%** | **4.13** | **13 / 13 PASS** | **9 / 13 Exact** | **874 / 2,101** |
+
+- **Cross-model validation (`Qwen4-35B-A3B-ISTA-GSQ-RCO-IQ3_XXS`, 13-task A/B/A)**: Overall geomean `391.2 → 400.4 tok/s` (**`+2.37%`**; Pure Gen `+1.87%`, Edit/Bridge `+2.96%`; `math_think` **`+19.7%`**, `logic_think` **`+13.6%`**, `json_extract_bridge` **`+11.0%`**, `multi_turn_edit` **`+7.8%`**, `code_refactor_bridge` **`+5.9%`**, `code_algo` **`+4.4%`**, `es_tech` **`-0.1%`**, max client-server gap `0.41%`, max junction `83 °C`).
+- **Long-context 46K/92K A/B/A prefill & decode (`scripts/long_ctx_gate.py`, `--ctx 131072`, `Huihui-Swift-IQ3_XXS`, `temp=0.7`)**: WMMA GEMM tail-only DFlash2 prefill preserves full cold prefill throughput (`4,403.8` vs. `4,428.7 tok/s` at 46K, `4,315.6` vs. `4,327.8 tok/s` at 92K, within `0.3–0.6%`), while the hybrid `DFlash2 ↔ MTP4` router eliminates the `-10%` to `-17.6%` stochastic/fine-tune regression of ungated DFlash2 (`46K` cached incremental **`+4.0%`** decode / **`+24.7%`** prefill, `92K` cold **`+0.6%`** decode, `0.07–0.11 s` cached TTFT).
+- **Live 128K multi-turn serving validation** (`Huihui-Swift-IQ3_XXS`, `--ctx 131072`, 68 consecutive requests scaling from `88.9K` up to **`124,269` context tokens**, `94.6K` mean depth): `0` failures, **`23,085` predicted tokens at `319.7 tok/s` sustained** (`3.64 tok/round`, `56.5%` acceptance, `98.1%` prefix cache hit rate across `6.31M` cached tokens, `0.12–0.13 s` cached TTFT at `89K–114K`, `18.4 / 20.0 GiB` VRAM, `55 °C` idle / `85 °C` peak). Also fits **`IQ3_S · 64K`** with DFlash2 active (`18.4 / 20.0 GiB` VRAM, `1.6 GiB` free).
+
 ---
 
 ## Key Technical Optimizations for Radeon RX 7900 XT (84 CUs)
@@ -179,7 +207,15 @@ Upstream kernel grid parameters were tuned for the 96-CU RX 7900 XTX (`192 WGs =
 - **Configurable checkpoint interval (`AMD_ENGINE_CKPT_EVERY` / `CKPT_EVERY`)**: Allows tuning the prompt checkpoint interval (default `2048`; setting `4096` cuts 11K-token prefill latency by `-58 ms` / `+2.2%`).
 - **Token-ID structural chat delimiters**: `crates/server/src/text.rs` and `text/markers.rs` only treat authentic protocol token IDs as `</think>` and `<tool_call>` boundaries during streaming, leaving quoted or literal tags inside generated code/text intact.
 
-### 8. Runtime Stability
+### 8. `DFlash2` Parallel Block-Diffusion Drafter, Wide-K Kernels & Hybrid `DFlash2 ↔ MTP4` Routing
+- **Native Vulkan `DFlash2` drafter (`crates/engine/src/dflash2.rs`, 13 `wave32` compute shaders `kernels/df_*.comp`)**: Loads `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` directly (`288 MiB` total VRAM: `218.8 MiB` weights, `18.6 MiB` F16 context/KV rings, `50.7 MiB` scratch), hooks target `hc_mixed` at trunk layers `[20, 24, 28, 32, 36]`, and executes the 5-layer dynamic-convolution + split-K (`NSPLITS=8`) sliding-window (`2048`) GQA drafter + shared target LM head (shortlist-aware duplicate-free Top-16 via `ctrl[18] = active_vocab`) + low-rank (`rank=256`) sequential path selector over Q4_K codebooks in a single cached fused `inject + propose` command buffer (**`0.95 ms`** total GPU time for 7 parallel drafts). Gracefully falls back to `Depth::SERVING_MTP4` on `OutOfBudget`.
+- **Wide-K zero-spill dense mat-vec kernels (`kernels/mvd_q4_k_wide.comp`, `kernels/mvd_q6_k_wide.comp`) + 84-CU small-row saturation**: Eliminates `mv_q4_k_mc` register spills at `NCOL = 8` for `K = 6144` (`WG=192`) and `K = 10240` (`WG=320`) with `rpg = 16`, cutting DFlash2 `ffn_down + fc` latency by **`6.5×`** (`577.5 → 89.0 µs`), paired with 84-CU small-row RPG saturation (`rows < 4096`), exact 2-wave `rows == 6144` (`rpg = 76`), and parallel 5-layer `kv_store` (`2` barriers instead of `10`, `25.1 → 10.5 µs`).
+- **Zero-extra-VRAM WMMA GEMM prefill & checkpoint restore (`record_inject_prefill_gemm`, `rebuild_from_ctx_gemm`)**: Reuses idle `Prefill` scratch (`wbig` + `fam`) via RDNA 3 WMMA `Gemm` inside the prefill command buffer (~`30×` faster than slice mat-vecs) and skips feature capture/injection completely on intermediate prefill chunks outside the pinned prefix and final `2048`-token window, keeping 46K–92K prefill at full `4,316–4,404 tok/s`.
+- **Context-aware coupled linear EV stopping (`DflashEvState` in `crates/engine/src/spec/session.rs`)**: Models verify latency as `verify_ms(k) = base_ms + slope_ms * k` initialized from context depth `pos0` (`0K..128K`), updated online via coupled normalized LMS across all depths simultaneously (`vms < 65 ms` guard), and combined with temperature-scaled per-position unbiased optional-stopping confidence calibration persisted across session turns.
+- **Zero-overhead 4-regime hybrid `DFlash2 ↔ MTP4` router (`DflashRouter`, `Depth::SERVING_MTP4`)**: Keeps native MTP synchronized during prefill/prompt checkpoints (`checkpoint_at_mtp`, `end_mtp` tracking) while running pure zero-catchup DFlash2 on deterministic short/medium contexts and routing deep (`>= 16K`) or stochastic (`temp >= 0.35`) turns to Phase 1 adaptive `MTP4` (dropping pending DFlash2 captures for zero overhead), with online per-regime EWMA throughput probing across multi-turn sessions.
+- **Built-in multilingual + code 40,960-token draft shortlist (`data/draft_vocab_bpe_code.u32`, `--draft-vocab bpe-code`)**: Combines all 276 Qwen4 control tokens (`>= 248044`), the top 32K multilingual BPE vocabulary (`0..32768`), and high-frequency code/technical tokens up to exact 40,960 IDs (0 extra VRAM, 0 extra latency vs. `q4x-pl`).
+
+### 9. Runtime Stability
 - Ported upstream Issue #13 matvec router parity fix.
 - Added `N_VOCAB` bounds guards in `generate.rs` and `api.rs` and per-request session/decoder recovery in `engine_worker.rs` so malformed or out-of-range states recover cleanly instead of terminating the worker thread.
 
@@ -197,8 +233,9 @@ Every optimization was validated against the CPU f64 reference implementation an
 | `gdn::gdn_vs_reference` | 30 GDN layers × 19 tokens | **PASS** (worst rel-L2 `1.8e-6`) |
 | `mtp::mtp_vs_reference` | 43 catch-up positions + chained drafts | **PASS** (43/43 greedy equal, rel-L2 `4.0e-5`) |
 | `window::window_vs_steps` | 2,400 tokens, 1,423 windows, 3,633 columns vs. plain step decoding | **PASS (`0 / 2,400` differing positions — 100% bit-exact)** |
-| Workspace CPU & HTTP tests | 40 engine (`spec::adaptive::*`, `spec::suffix::bridged_*`, `spec::depth::*`, `tail_sort_fits_dense_scratch`), 16 server lib, 1 CLI args, 22 scripted HTTP, 11 crate tests | **PASS (`90 / 90`, 0 GPU required)** |
-| Release gate A/B/A suite (`scripts/phase_gate_bench.py`) | 13 diverse tasks (code/edits/refactor/JSON/math/logic/Spanish/prose/anti-repeat/multi-turn/8K needle/tool-call/t=0.6), interleaved `prod#1 → cand → prod#2` | **PASS (`13 / 13` functional checks, `+2.01%` geomean, max `0.48%` client-server TPS gap)** |
+| Workspace CPU & HTTP tests | 44 engine (`dflash2::*`, `spec::session::dflash_*`, `spec::draft_vocab_tests::bpe_code_*`, `spec::adaptive::*`, `spec::suffix::bridged_*`, `spec::depth::*`, `tail_sort_fits_dense_scratch`), 16 server lib, 1 CLI args, 22 scripted HTTP, 11 crate tests | **PASS (`94 / 94`, 0 GPU required)** |
+| Release gate A/B/A suite (`scripts/phase_gate_bench.py`) | 13 diverse tasks (code/edits/refactor/JSON/math/logic/Spanish/prose/anti-repeat/multi-turn/8K needle/tool-call/t=0.6), interleaved `prod#1 → cand → prod#2` | **PASS (`13 / 13` functional checks, `9 / 13` SHA-256 exact, `+2.41%` SC117 / `+2.37%` ISTA geomean, max `0.52%` client-server TPS gap)** |
+| Long-context 46K/92K A/B/A gate (`scripts/long_ctx_gate.py`) | Cold 46K/92K prefill + cached incremental turns + stochastic (`t=0.7`) decode at `--ctx 131072` (`Huihui-Swift-IQ3_XXS`) | **PASS (`4,404 / 4,316 tok/s` prefill, `+4.0%` 46K incr / `+0.6%` 92K decode, `0.07–0.11 s` cached TTFT)** |
 | End-to-end A/B parity | 11 workloads vs. `a444932` (`1bea08e`) + 8 prefill/decode workloads for `IQ3` & `IQ2` align-2/`WAHEAD` (`PF_EXP_GU=0`) | **PASS (`11 / 11` & `8 / 8` SHA-256 bit-exact)** |
 | Offline RADV/ACO `shaderstats` | All 10 fused & non-fused `IQ3`/`IQ2` prefill GEMM kernels (`RADV_FORCE_FAMILY=navi31`, `AHEAD=2`, `WAHEAD=1`) | **PASS (`192 VGPRs`, `0 spills`, `32,768 B LDS`)** |
 
@@ -245,13 +282,19 @@ AMD_ENGINE_CKPT_EVERY=4096 \
 target/release/amd-engine-server \
   --host 127.0.0.1 --port 8090 \
   --ctx 131072 --kv q8 \
-  --spec 4 --margins 0.5,1,2,3.5 --spec-adaptive \
-  --suffix auto --draft-bridge --draft-vocab q4x-pl --prefill f16
+  --spec 7 --dflash2 /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
+  --suffix auto --draft-bridge --draft-vocab bpe-code --shortlist 40960 --prefill f16
 ```
+
+Without `--dflash2` (or if DFlash2 is skipped due to VRAM budget), use the Phase 1 native MTP4 flags (`--spec 4 --margins 0.5,1,2,3.5 --spec-adaptive`).
 
 Key environment variables (all overrideable):
 - `ATTN_SPARSE_WG=256` — auto-enabled by `--rx7900xt` for narrow decode grids (`cols <= 4`); set `64` to force 2-wave decode everywhere.
 - `PF_EXP_AHEAD=2` / `PF_EXP_WAHEAD=1` — auto-enabled by `--rx7900xt` for prefill expert GEMM pipelining (`PF_EXP_GU=0` disables fused `gate+up+SwiGLU`).
+- `AMD_ENGINE_DFLASH2=/path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` — equivalent to `--dflash2`.
+- `AMD_ENGINE_DFLASH2_HYBRID=1` — enable zero-overhead 4-regime hybrid `DFlash2 ↔ MTP4` routing (default on; set `0` for pure DFlash2; tune regime thresholds with `AMD_ENGINE_DFLASH2_DEEP_CTX=16384` and `AMD_ENGINE_DFLASH2_MAX_TEMP=0.35`).
+- `AMD_ENGINE_DFLASH2_CONF_MODE=ev` — coupled linear EV verify-depth stopping (default when `--dflash2` is active; set `none` to disable gating or `cum` with `--dflash2-min-conf`).
+- `AMD_ENGINE_DRAFT_VOCAB=bpe-code` — built-in 40,960-token multilingual+code shortlist (`q4x-pl`, `bpe-code`, or path to a custom `.u32` / newline token-ID file).
 - `AMD_ENGINE_SPEC_ADAPTIVE=1` — equivalent to `--spec-adaptive`.
 - `AMD_ENGINE_DRAFT_BRIDGE=1` — equivalent to `--draft-bridge` (`AMD_ENGINE_BRIDGE_MIN_K`, `AMD_ENGINE_BRIDGE_MIN_EXT`, `AMD_ENGINE_BRIDGE_GAP` allow ablation tuning).
 - `AMD_ENGINE_CKPT_EVERY=4096` (alias `CKPT_EVERY`) — prompt checkpoint interval in tokens (default `2048`).
@@ -299,6 +342,10 @@ cargo test --release -p engine --test window window_vs_steps -- --ignored --noca
 
 # Per-round kernel profiler (1K and 16K context)
 cargo run --release -p engine --example round_profile -- --depths 1000,16000 --rounds 24 --reps 16 --ctx 65536
+
+# Reusable interleaved A/B/A release gates (13-task intelligence + 46K/92K long-context prefill/decode)
+python3 scripts/phase_gate_bench.py --model /path/to/model.gguf --configs prod,dflash2_v2_hybrid
+python3 scripts/long_ctx_gate.py --model /path/to/model.gguf --temp 0.7 --configs prod,cand_hybrid
 ```
 
 ---
@@ -308,12 +355,14 @@ cargo run --release -p engine --example round_profile -- --depths 1000,16000 --r
 | Path | Description |
 | --- | --- |
 | `crates/gpu` | Vulkan 1.3 compute layer (BDA push constants, arenas, pre-recorded command buffers, RADV device selection) |
-| `kernels/` | Hand-written GLSL compute shaders compiled to SPIR-V at build time |
-| `crates/engine` | Decode, prefill, sparse attention, GDN, MoE, hyper-connections, MTP speculation, KV cache |
+| `kernels/` | Hand-written GLSL compute shaders compiled to SPIR-V at build time (including 13 `df_*.comp` and `mvd_q{4,6}_k_wide.comp`) |
+| `crates/engine` | Decode, prefill, sparse attention, GDN, MoE, hyper-connections, MTP & `DFlash2` hybrid speculation, KV cache |
 | `crates/server` | OpenAI-compatible HTTP server, streaming SSE, tool-call parser, RX 7900 XT preset loader |
 | `crates/cli` | `amd-engine` model inspection and CLI tool |
 | `crates/gguf`, `model`, `tokenizer`, `template`, `quant` | GGUF loader, architecture configuration, tokenizer, chat template, block quantizers |
 | `crates/reference` | CPU f64 reference implementation used to verify GPU kernels |
+| `data/` | Built-in 40,960-token draft shortlists (`draft_vocab_q4x_pl.u32`, `draft_vocab_bpe_code.u32`) |
+| `scripts/` | Interleaved A/B/A verification gates (`phase_gate_bench.py`, `long_ctx_gate.py`) |
 | `tools/shaderstats.sh` | Offline RADV/ACO Navi 31 register/occupancy/spill analyzer (`RADV_FORCE_FAMILY=navi31`) |
 
 ---
