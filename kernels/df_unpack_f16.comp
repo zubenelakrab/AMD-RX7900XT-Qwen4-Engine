@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Unpacks `n` rows of `cols` f16 values starting at row `src_off` into contiguous f32 [n][cols].
+// Grid: (cols / 256, n, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F16Buf src;
+    F32Buf dst;
+    uint src_off;
+    uint cols;
+} p;
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    if (c < p.cols) {
+        p.dst.v[row * p.cols + c] = float(p.src.v[(p.src_off + row) * p.cols + c]);
+    }
+}

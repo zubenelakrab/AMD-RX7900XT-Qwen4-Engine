@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Batched DFlash2 Top-16 stage 1: extracts top-64 u64 keys per 4096-logit slice across `rows` rows.
+// Grid: (ceil(n_vocab / 4096), rows, 1), local_size_x = 1024.
+#define SAMPLE_SELECT
+#include "common.glsl"
+#include "sample.glsl"
+layout(local_size_x = 1024) in;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf { uint64_t v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf logits;   // f32 [rows][n_vocab]
+    U64Buf cand;     // u64 [rows][groups * 64]
+    U32Buf ctrl;     // optional ctrl buffer: ctrl[18] = active_vocab (<= n_vocab); 0 = use n_vocab
+    uint n_vocab;
+    uint groups;
+} p;
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint g = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint base = g * SAMPLE_SLICE;
+    uint row_off = row * p.n_vocab;
+    uint active_n = (uint64_t(p.ctrl) != 0ul) ? p.ctrl.v[18] : p.n_vocab;
+    uint64_t k[4];
+    for (uint i = 0u; i < 4u; i++) {
+        uint tok = base + lid + 1024u * i;
+        k[i] = tok < active_n ? sample_key(p.logits.v[row_off + tok], tok) : 0ul;
+    }
+    sample_top64(lid, k);
+    if (lid < SAMPLE_KEEP) {
+        p.cand.v[(row * p.groups + g) * SAMPLE_KEEP + lid] = stop[lid];
+    }
+}

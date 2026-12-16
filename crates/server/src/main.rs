@@ -141,8 +141,27 @@ fn main() {
         "f16" => false,
         o => die(format!("--kv {o}: q8 or f16")),
     };
+    let dflash2_path = arg("--dflash2")
+        .or_else(|| std::env::var("AMD_ENGINE_DFLASH2").ok().filter(|s| !s.is_empty()));
+    if let Some(p) = dflash2_path {
+        let pb = std::path::PathBuf::from(&p);
+        if !pb.is_file() {
+            die(format!("--dflash2 {p}: file not found"));
+        }
+        opt.dflash2 = Some(pb);
+    }
+    if let Some(c) = arg("--dflash2-min-conf") {
+        let v: f32 = c
+            .parse()
+            .ok()
+            .filter(|&x| (0.0..=1.0).contains(&x))
+            .unwrap_or_else(|| die(format!("--dflash2-min-conf {c}: float in 0..=1")));
+        // SAFETY: invoked at process startup before spawning any worker or async runtime thread.
+        unsafe { std::env::set_var("AMD_ENGINE_DFLASH2_MIN_CONF", v.to_string()) };
+    }
     let max_spec = engine::decode::MAX_COLS - 1;
-    let n: usize = match parsed("--spec", "2").parse() {
+    let default_spec = if opt.dflash2.is_some() { "7" } else { "2" };
+    let n: usize = match parsed("--spec", default_spec).parse() {
         Ok(d) if d <= max_spec => d,
         _ => die(format!("--spec: 0 to {max_spec}")),
     };
@@ -181,6 +200,7 @@ fn main() {
         opt.draft_vocab = match spec.as_str() {
             "stock" => None,
             "q4x-pl" => Some(server::engine_worker::DraftVocab::Q4xPl),
+            "bpe-code" => Some(server::engine_worker::DraftVocab::BpeCode),
             path => {
                 let raw = std::fs::read(path)
                     .unwrap_or_else(|e| die(format!("--draft-vocab {path}: {e}")));
@@ -401,6 +421,11 @@ fn main() {
         })),
         "call_margins": opt.suffix.and_then(|p| p.call_depth).and_then(|d| d.margins()),
         "shortlist": opt.shortlist,
+        "dflash2": opt.dflash2.as_ref().map(|p| p.display().to_string()),
+        "dflash2_min_conf": std::env::var("AMD_ENGINE_DFLASH2_MIN_CONF")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0),
         "draft_vocab": opt.draft_vocab.as_ref().map(|v| v.label()).unwrap_or("stock"),
         "prefix_cache_mb": opt.prefix_cache_mb,
         "prefill_chunk_tokens": engine::decode::pf_max(),

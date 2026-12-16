@@ -156,6 +156,8 @@ fn rig_with(
                 suffix_accepted: 0,
                 bridge_rounds: 0,
                 bridge_accepted: 0,
+                dflash2_rounds: 0,
+                dflash2_accepted: 0,
                 eog: n == whole,
                 load_s: 0.0,
                 first_s: 0.5,

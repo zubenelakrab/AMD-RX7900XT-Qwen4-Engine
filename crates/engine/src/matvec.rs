@@ -103,13 +103,12 @@ pub fn unit_weights(ty: GgmlType) -> u64 {
     }
 }
 
-/// Lanes per row: one lane per unit up to a full wave.
+/// Lanes per row: power-of-two lane count up to a full wave (32) and ≤ `units`.
 pub fn lanes_per_row(units: u32) -> u32 {
-    assert!(
-        units >= 4 && units.is_power_of_two(),
-        "units per row {units} must be a power of two ≥ 4"
-    );
-    units.min(32)
+    assert!(units >= 4, "units per row {units} must be ≥ 4");
+    // Largest power of two ≤ units.min(32): identical to `units.min(32)` for power-of-two K,
+    // and selects 32 lanes for non-power-of-two K like 6144 (96/384 units) or 10240 (160 units).
+    1u32 << (31 - units.min(32).leading_zeros())
 }
 
 /// Lanes per row for a call: [`lanes_per_row`], except Q5_K (64-weight units) is capped at 16, which the

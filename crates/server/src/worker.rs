@@ -82,6 +82,9 @@ pub struct GenStats {
     pub suffix_accepted: usize,
     pub bridge_rounds: usize,
     pub bridge_accepted: usize,
+    /// Rounds sourced from the DFlash2 block-diffusion drafter and their accepted tokens.
+    pub dflash2_rounds: usize,
+    pub dflash2_accepted: usize,
     /// An end-of-generation token ended it.
     pub eog: bool,
     /// The model was loaded for this request: seconds.

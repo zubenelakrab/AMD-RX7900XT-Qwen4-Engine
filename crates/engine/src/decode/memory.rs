@@ -157,6 +157,11 @@ impl<'g> Decoder<'g> {
             add("draft shortlist", &sl.head);
             add("draft shortlist", &sl.map);
         }
+        if let Some(df) = &self.dflash2 {
+            for (name, buf) in df.memory_rows() {
+                add(name, buf);
+            }
+        }
         if let Some(sn) = &self.snap {
             add("debug snapshots", sn);
         }

@@ -121,6 +121,9 @@ impl<'g> Decoder<'g> {
                     snap_res(&mut r, s.res[cur], pl);
                 }
                 if side == 0 {
+                    if let (Some(df), Some(slot)) = (&self.dflash2, crate::dflash2::target_slot(il)) {
+                        df.record_capture_f32(&mut r, s.mixed, 1, slot, crate::dflash2::FeatSrc::Step);
+                    }
                     mark!(if is_attn(il) { "attention" } else { "GDN" });
                     match &l.mixer {
                         Mixer::Gdn(..) if !on("gdn") => {}
@@ -219,6 +222,10 @@ impl<'g> Decoder<'g> {
         self.awaiting = 0;
         self.h_src = HSrc::Zero;
         self.mtp_pos = 0;
+        self.df_pending = None;
+        if let Some(df) = &mut self.dflash2 {
+            df.reset();
+        }
         let (states, scratch, win) = (&self.states, &self.scratch, self.ple_win);
         self.gpu.once(|r| {
             r.fill(&states.buffer, 0, states.buffer.size, 0);
@@ -245,6 +252,7 @@ impl<'g> Decoder<'g> {
         assert_eq!(ple.len(), 2048);
         assert_eq!(self.awaiting, 0, "accept() the last window first");
         self.flush()?;
+        self.dflash2_flush_pending()?;
         self.tier_before(tier::TRUNK, pos, 1)?;
         let tw = std::time::Instant::now();
         // SAFETY: the GPU is idle between steps (run waits for completion).
@@ -260,6 +268,9 @@ impl<'g> Decoder<'g> {
         self.host.write_s += tw.elapsed().as_secs_f64();
         let t = self.gpu.run(self.cmd.as_ref().unwrap())?;
         self.h_src = HSrc::Plain { next: pos + 1 };
+        if self.dflash2.is_some() {
+            self.df_pending = Some((crate::dflash2::FeatSrc::Step, pos, 1));
+        }
         let o = STEP_OUT as usize;
         let tr = std::time::Instant::now();
         let out = SampleOut::from_bytes(&b[o..o + SampleOut::BYTES as usize]);
@@ -280,6 +291,7 @@ impl<'g> Decoder<'g> {
         assert_eq!(ple.len(), 2048);
         assert_eq!(self.awaiting, 0, "accept() the last window first");
         self.flush()?;
+        self.dflash2_flush_pending()?;
         self.tier_before(tier::TRUNK, pos, 1)?;
         if self.cmd_quiet.is_none() {
             let (c, _, res_final) = self.record(true)?;
@@ -296,6 +308,9 @@ impl<'g> Decoder<'g> {
         }
         let t = self.gpu.run(self.cmd_quiet.as_ref().unwrap())?;
         self.h_src = HSrc::Plain { next: pos + 1 };
+        if self.dflash2.is_some() {
+            self.df_pending = Some((crate::dflash2::FeatSrc::Step, pos, 1));
+        }
         Ok(t)
     }
 

@@ -32,6 +32,31 @@ pub fn generate_in(
         out
     };
     let spec = cfg.depth.drafts() > 0;
+    let use_dflash2 = spec && dec.has_dflash2();
+    let df_min_conf: f32 = std::env::var("AMD_ENGINE_DFLASH2_MIN_CONF")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    // Default to self-calibrating EV stopping whenever DFlash2 is active and no explicit
+    // fixed threshold was requested (`AMD_ENGINE_DFLASH2_CONF_MODE=none` disables gating).
+    let df_conf_mode = match std::env::var("AMD_ENGINE_DFLASH2_CONF_MODE") {
+        Ok(v) => v.to_ascii_lowercase(),
+        Err(_) if df_min_conf > 0.0 => "cum".to_string(),
+        Err(_) => "ev".to_string(),
+    };
+    let df_ev_alpha: f32 = std::env::var("AMD_ENGINE_DFLASH2_EV_ALPHA")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.92);
+    let df_ev_cal = std::env::var("AMD_ENGINE_DFLASH2_EV_CAL")
+        .map_or(true, |v| v != "0");
+    let df_min_keep: usize = std::env::var("AMD_ENGINE_DFLASH2_MIN_KEEP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let df_fallback = use_dflash2
+        && std::env::var("AMD_ENGINE_DFLASH2_FALLBACK").as_deref() == Ok("1");
+    let need_mtp = spec && (!use_dflash2 || df_fallback);
     let mut st = Stats::default();
     let mut drafts_log = Vec::new();
     let mut first_logits = None;
@@ -48,7 +73,7 @@ pub fn generate_in(
         0
     };
     let plan = images::Plan::new(prompt, cfg.images);
-    let mut start = resume(dec, sess, &mut st, plan.ident(prompt), spec, cfg.park)?;
+    let mut start = resume(dec, sess, &mut st, plan.ident(prompt), need_mtp, cfg.park)?;
     let ch = Chunks::new(np, dec.ctx as usize);
     // image cells that no chunk reaches from this start: the prompt is decoded from its beginning
     if start > 0 && cfg.prefill && (ch.end(start)..np - 1).any(|c| plan.is_image(c)) {
@@ -88,7 +113,7 @@ pub fn generate_in(
         LIVE_PREFILL_POS.store(pos as u64, AtomicOrdering::Relaxed);
         if gone() {
             // The decoder stands at pos; the next token is kept too (catch-up when parking).
-            plan.keep(sess, prompt, pos, spec, dec.prefill_ready(pos as u32));
+            plan.keep(sess, prompt, pos, need_mtp, dec.prefill_ready(pos as u32));
             st.prompt_s = t0.elapsed().as_secs_f64();
             return Ok(Generated {
                 tokens: Vec::new(),
@@ -111,7 +136,7 @@ pub fn generate_in(
         };
         let fits = cfg.prefill && dec.prefill_fits(pos as u32, chunk as u32);
         let (rows, want_chunk) = plan.chunk(pos, chunk, fits, ch.min(pos, chunk));
-        if want_chunk && (!spec || dec.prefill_ready(pos as u32)) {
+        if want_chunk && (!need_mtp || dec.prefill_ready(pos as u32)) {
             let ples = match ahead.take() {
                 Some((p, n, v)) if p == pos && n == chunk => v,
                 _ => gather(pos, chunk),
@@ -126,7 +151,7 @@ pub fn generate_in(
             let (r, v) = std::thread::scope(|s| {
                 let h = (next.1 >= CHUNK_MIN).then(|| s.spawn(|| gather(next.0, next.1)));
                 let r =
-                    dec.prefill_cells(&prompt[pos..pos + chunk], pos as u32, &ples, spec, &rows);
+                    dec.prefill_cells(&prompt[pos..pos + chunk], pos as u32, &ples, need_mtp, &rows);
                 (r, h.map(|h| h.join().unwrap()))
             });
             r?;
@@ -136,7 +161,7 @@ pub fn generate_in(
                 if dec.checkpoint_at(pos as u32) != Some(pos as u32) {
                     checkpoint_pinned(dec, &mut st, pos, None, np - 1, pin_prefix)?;
                 }
-                if sess.pin_prefix(dec, &prompt[..pin_prefix], spec) {
+                if sess.pin_prefix(dec, &prompt[..pin_prefix], need_mtp) {
                     st.pinned_saved = true;
                 }
                 last_ck = pos;
@@ -146,7 +171,7 @@ pub fn generate_in(
             }
             continue;
         }
-        if spec {
+        if need_mtp {
             dec.draft(prompt[pos], pos as u32, 0)?;
         }
         if cfg.prompt_window && !want_chunk && left > MAX_COLS {
@@ -163,21 +188,21 @@ pub fn generate_in(
         }
         if pin_prefix > 0 && pos == pin_prefix {
             if dec.checkpoint_at(pos as u32) != Some(pos as u32) {
-                checkpoint_pinned(dec, &mut st, pos, spec.then(|| prompt[pos]), np - 1, pin_prefix)?;
+                checkpoint_pinned(dec, &mut st, pos, need_mtp.then(|| prompt[pos]), np - 1, pin_prefix)?;
             }
-            if sess.pin_prefix(dec, &prompt[..pin_prefix], spec) {
+            if sess.pin_prefix(dec, &prompt[..pin_prefix], need_mtp) {
                 st.pinned_saved = true;
             }
             last_ck = pos;
         } else if plan.due(cfg.ckpt_every, pos, last_ck, np) {
-            checkpoint_pinned(dec, &mut st, pos, spec.then(|| prompt[pos]), np - 1, pin_prefix)?;
+            checkpoint_pinned(dec, &mut st, pos, need_mtp.then(|| prompt[pos]), np - 1, pin_prefix)?;
             last_ck = pos;
         }
     }
     // The next request's history will differ from this sequence somewhere after the prompt: keep the
     // state of this point (unless the request resumed exactly here from a checkpoint).
     if dec.checkpoint_at(np as u32 - 1) != Some(np as u32 - 1) {
-        checkpoint_pinned(dec, &mut st, np - 1, spec.then(|| prompt[np - 1]), np - 1, pin_prefix)?;
+        checkpoint_pinned(dec, &mut st, np - 1, need_mtp.then(|| prompt[np - 1]), np - 1, pin_prefix)?;
     }
     // committed tokens are fed before each proposal; the region starts where the prompt ends
     let mut index = index.map_or_else(Default::default, |h| h.join().unwrap());
@@ -186,6 +211,14 @@ pub fn generate_in(
     });
     let mut suffix_cooldown = 0u8;
     let mut bridge_cooldown = 0u8;
+    let mut df_ema: f32 = 3.0;
+    let mut df_fallback_probe: u32 = 0;
+    // Online latency curve (ms) and per-position Bayesian calibration for EV stopping (W1..W8).
+    let mut df_draft_ms_ema: f32 = 0.85;
+    let mut df_verify_ms_ema: [f32; crate::dflash2::MAX_DRAFTS + 1] =
+        [5.10, 6.01, 6.87, 7.59, 8.58, 9.46, 10.42, 11.39];
+    let mut df_cal_pred: [f32; crate::dflash2::MAX_DRAFTS] = [4.0; crate::dflash2::MAX_DRAFTS];
+    let mut df_cal_hits: [f32; crate::dflash2::MAX_DRAFTS] = [4.0 * df_ev_alpha; crate::dflash2::MAX_DRAFTS];
     let mut history = (matches!(cfg.depth, Depth::Margins3(_))
         && std::env::var("AMD_ENGINE_ADAPT_MTP").as_deref() == Ok("1"))
         .then(depth::DraftHistory::default);
@@ -219,7 +252,7 @@ pub fn generate_in(
         // ... and somewhere inside the answer: keep points there too
         if cfg.ckpt_gen > 0 && pos0 - last_ck >= cfg.ckpt_gen {
             let t = Instant::now();
-            checkpoint_pinned(dec, &mut st, pos0, spec.then_some(id_last), np - 1, pin_prefix)?;
+            checkpoint_pinned(dec, &mut st, pos0, need_mtp.then_some(id_last), np - 1, pin_prefix)?;
             tl.ckpt_s += t.elapsed().as_secs_f64();
             last_ck = pos0;
         }
@@ -230,7 +263,7 @@ pub fn generate_in(
         let mut gpu_us = 0f64;
         if depth == 0 {
             let mut draft_s = 0.0;
-            if spec {
+            if need_mtp {
                 let pr = Probe::start(dec);
                 let (_, tm) = dec.draft(id_last, pos0 as u32, 0)?;
                 draft_s = pr.end(dec, Side::Draft, &mut tl);
@@ -311,48 +344,135 @@ pub fn generate_in(
                 .propose_until(cap, kmin)
                 .filter(|p| pol.accept_proposal(region, p, cap, suffix_cooldown))
         });
-        let mut source = match proposal {
-            Some(_) => DraftSource::Suffix,
-            None => DraftSource::Mtp,
+        let round_use_df = use_dflash2
+            && proposal.is_none()
+            && (!df_fallback
+                || pos0 <= crate::dflash2::WINDOW as usize
+                || df_ema >= 1.5
+                || df_fallback_probe % 8 == 0);
+        if use_dflash2 && proposal.is_none() && !round_use_df {
+            df_fallback_probe += 1;
+        }
+        let mut source = if proposal.is_some() {
+            DraftSource::Suffix
+        } else if round_use_df {
+            DraftSource::Dflash2
+        } else {
+            DraftSource::Mtp
         };
+        let was_dflash2 = source == DraftSource::Dflash2;
         let mut match_k = proposal.as_ref().map_or(0, |p| p.k.min(u8::MAX as usize) as u8);
         let dpol = cfg.suffix.map_or(cfg.depth, |p| p.depth(region, cfg.depth));
-        let mut cap = dpol.drafts().min(left - 1).min(room - 1);
-        // Online EMA cap (Stats::adapt): stop asking for MTP drafts whose positions barely survive;
-        // suffix proposals keep their own W12 length, gated by the policy's minimum.
-        if dpol.is_adaptive() && proposal.is_none() {
-            cap = cap.min(st.adapt.cap(cap));
-        }
-        let depth = history.as_ref().map_or(cap, |h| h.limit(cap));
-        let pr = Probe::start(dec);
-        // with a proposal the MTP cache still takes this position's cell (and the last window's
-        // accepted columns), so that a later MTP round finds it level with the sequence
-        let n_mtp = if proposal.is_some() { 0 } else { depth };
-        let (d, tm) = dec.draft(id_last, pos0 as u32, n_mtp)?;
-        let draft_s = pr.end(dec, Side::Draft, &mut tl);
-        st.draft_s += draft_s;
-        gpu_us += tm.map_or(0.0, |t| t.total_us);
-        let mut t = Instant::now();
         let mut mg = [0f32; MAX_COLS - 1];
         let mut mtp_verified = 0usize;
-        let (mut drafts, mut drafted, n_margins, mut verify_depth) = match proposal {
-            Some(p) => {
-                let n = p.tokens.len();
-                st.suffix_rounds += 1;
-                (p.tokens, n, 0, n)
+        let (draft_s, mut drafts, mut drafted, n_margins, mut verify_depth) = if let Some(p) = proposal {
+            let mut draft_s = 0.0;
+            if need_mtp {
+                let pr = Probe::start(dec);
+                let (_, tm) = dec.draft(id_last, pos0 as u32, 0)?;
+                draft_s = pr.end(dec, Side::Draft, &mut tl);
+                st.draft_s += draft_s;
+                gpu_us += tm.map_or(0.0, |t| t.total_us);
             }
-            None => {
-                let raw_drafts: Vec<u32> = d.iter().map(|o| o.token).collect();
-                drafts_log.push((pos0 as u32, raw_drafts.clone()));
-                for (m, o) in mg.iter_mut().zip(&d) {
-                    *m = o.margin;
+            let n = p.tokens.len();
+            st.suffix_rounds += 1;
+            (draft_s, p.tokens, n, 0, n)
+        } else if round_use_df {
+            let dcap = cfg
+                .depth
+                .drafts()
+                .min(crate::dflash2::MAX_DRAFTS)
+                .min(left - 1)
+                .min(room - 1);
+            let pr = Probe::start(dec);
+            let (picks, tm) = dec.dflash2_propose(id_last, pos0 as u32, dcap)?;
+            let mut draft_s = pr.end(dec, Side::Draft, &mut tl);
+            gpu_us += tm.map_or(0.0, |t| t.total_us);
+            if need_mtp {
+                let pr2 = Probe::start(dec);
+                let (_, tm2) = dec.draft(id_last, pos0 as u32, 0)?;
+                draft_s += pr2.end(dec, Side::Draft, &mut tl);
+                gpu_us += tm2.map_or(0.0, |t| t.total_us);
+            }
+            st.draft_s += draft_s;
+            st.dflash2_rounds += 1;
+            let raw_drafts: Vec<u32> = picks.iter().map(|o| o.token).collect();
+            drafts_log.push((pos0 as u32, raw_drafts.clone()));
+            for (m, o) in mg.iter_mut().zip(&picks) {
+                *m = o.conf;
+            }
+            let vlen = if df_conf_mode == "ev" {
+                let mut best_k = df_min_keep.min(picks.len());
+                let mut best_rate = 0.0f32;
+                let mut exp_tok = 1.0f32;
+                let mut cum = 1.0f32;
+                if df_min_keep == 0 {
+                    best_rate = 1.0 / (df_draft_ms_ema + df_verify_ms_ema[0]);
                 }
-                // a doubtful draft is not worth its window column
-                let vlen = dpol.verify(&mg[..d.len()]);
-                mtp_verified = vlen;
-                (raw_drafts, depth, d.len(), vlen)
+                for (j, o) in picks.iter().enumerate() {
+                    let alpha_j = if df_ev_cal {
+                        (df_cal_hits[j] / df_cal_pred[j].max(1e-3)).clamp(0.45, 1.0)
+                    } else {
+                        df_ev_alpha
+                    };
+                    cum *= (o.conf * alpha_j).min(1.0);
+                    exp_tok += cum;
+                    let k = j + 1;
+                    if k >= df_min_keep {
+                        let rate = exp_tok / (df_draft_ms_ema + df_verify_ms_ema[k]);
+                        if rate > best_rate {
+                            best_rate = rate;
+                            best_k = k;
+                        }
+                    }
+                }
+                best_k
+            } else if df_min_conf > 0.0 && df_conf_mode != "none" {
+                let mut keep = df_min_keep.min(picks.len());
+                let mut cum = 1.0f32;
+                for (j, o) in picks.iter().enumerate() {
+                    let score = if df_conf_mode == "cum" {
+                        cum *= o.conf;
+                        cum
+                    } else {
+                        o.conf
+                    };
+                    if j < df_min_keep || score >= df_min_conf {
+                        keep = j + 1;
+                    } else {
+                        break;
+                    }
+                }
+                keep.min(picks.len())
+            } else {
+                picks.len()
+            };
+            mtp_verified = vlen;
+            (draft_s, raw_drafts, picks.len(), picks.len(), vlen)
+        } else {
+            let mut cap = dpol.drafts().min(left - 1).min(room - 1);
+            // Online EMA cap (Stats::adapt): stop asking for MTP drafts whose positions barely survive;
+            // suffix proposals keep their own W12 length, gated by the policy's minimum.
+            if dpol.is_adaptive() {
+                cap = cap.min(st.adapt.cap(cap));
             }
+            let depth = history.as_ref().map_or(cap, |h| h.limit(cap));
+            let pr = Probe::start(dec);
+            let (d, tm) = dec.draft(id_last, pos0 as u32, depth)?;
+            let draft_s = pr.end(dec, Side::Draft, &mut tl);
+            st.draft_s += draft_s;
+            gpu_us += tm.map_or(0.0, |t| t.total_us);
+            let raw_drafts: Vec<u32> = d.iter().map(|o| o.token).collect();
+            drafts_log.push((pos0 as u32, raw_drafts.clone()));
+            for (m, o) in mg.iter_mut().zip(&d) {
+                *m = o.margin;
+            }
+            // a doubtful draft is not worth its window column
+            let vlen = dpol.verify(&mg[..d.len()]);
+            mtp_verified = vlen;
+            (draft_s, raw_drafts, depth, d.len(), vlen)
         };
+        let mut t = Instant::now();
         let margins = &mg[..n_margins];
         // Sanitize invalid token ids before DraftBridge sees them.
         if let Some(bad) = drafts.iter().position(|&tk| tk >= crate::sample::N_VOCAB) {
@@ -361,14 +481,20 @@ pub fn generate_in(
             verify_depth = verify_depth.min(bad);
             mtp_verified = mtp_verified.min(bad);
         }
-        // DraftBridge (arXiv:2612.23924): extend MTP drafts with a read-only suffix-index
+        // DraftBridge (arXiv:2612.23924): extend MTP or DFlash2 drafts with a read-only suffix-index
         // continuation into the remaining columns of the verify window (up to MAX_COLS - 1).
-        if source == DraftSource::Mtp {
+        if source == DraftSource::Mtp || source == DraftSource::Dflash2 {
             let win_cap = (MAX_COLS - 1).min(left - 1).min(room - 1);
             if let (Some(pol), Some(bp)) = (cfg.suffix, cfg.suffix.and_then(|p| p.bridge)) {
                 let valid_len = drafts.len();
                 if bridge_cooldown == 0 && valid_len > 0 && win_cap > verify_depth {
-                    let max_j = if bp.corroborate { valid_len } else { verify_depth };
+                    let max_j = if was_dflash2 {
+                        verify_depth.max(1).min(valid_len)
+                    } else if bp.corroborate {
+                        valid_len
+                    } else {
+                        verify_depth
+                    };
                     let mut bridged: Option<(usize, suffix::Proposal)> = None;
                     for j in (1..=max_j).rev() {
                         let room_ext = win_cap.saturating_sub(j);
@@ -382,17 +508,21 @@ pub fn generate_in(
                         if let Some(p) =
                             index.propose_bridged(&drafts[..j], room_ext, kmin, bp.allow_gap, np)
                         {
-                            // Ensure net window expansion over what MTP would already verify
+                            // Ensure net window expansion over what the drafter would already verify
                             // (`j + p.tokens.len() >= verify_depth + bp.min_ext`).
                             let net_gain = (j + p.tokens.len()).saturating_sub(verify_depth);
                             if p.k < kmin || net_gain < bp.min_ext {
                                 continue;
                             }
-                            // If `j < verify_depth`, do not overwrite a high-margin intentional
-                            // MTP edit (`margin >= 3.5`) unless the context agrees with `drafts[j]`.
+                            // If `j < verify_depth`, do not overwrite a high-confidence intentional
+                            // edit unless the context agrees with `drafts[j]`.
                             if j < verify_depth {
                                 let agrees = p.tokens.first().copied() == Some(drafts[j]);
-                                let low_margin = j < margins.len() && margins[j] < 3.5;
+                                let low_margin = if was_dflash2 {
+                                    j < margins.len() && margins[j] < 0.92
+                                } else {
+                                    j < margins.len() && margins[j] < 3.5
+                                };
                                 if !agrees && !(low_margin && p.k > kmin) {
                                     continue;
                                 }
@@ -475,17 +605,18 @@ pub fn generate_in(
         if dpol.is_adaptive() {
             match source {
                 DraftSource::Mtp => st.adapt.observe(v.taken.len().min(depth), v.confirmed),
-                DraftSource::Bridge => {
+                DraftSource::Bridge if !was_dflash2 => {
                     st.adapt.observe(
                         v.taken.len().min(mtp_verified),
                         v.confirmed.min(mtp_verified),
                     );
                 }
-                DraftSource::Suffix | DraftSource::None => {}
+                DraftSource::Bridge | DraftSource::Dflash2 | DraftSource::Suffix | DraftSource::None => {}
             }
         }
         // the shortlist is still the one the drafts came from: the ring takes new tokens below
         let short_miss = (source == DraftSource::Mtp
+            || source == DraftSource::Dflash2
             || (source == DraftSource::Bridge && v.confirmed < mtp_verified))
             && v.rejected
                 .is_some_and(|tk| dec.in_shortlist(tk) == Some(false));
@@ -509,8 +640,43 @@ pub fn generate_in(
             bridge_cooldown = bridge_cooldown.saturating_sub(1);
         } else {
             suffix_cooldown = suffix_cooldown.saturating_sub(1);
+            if source == DraftSource::Dflash2 {
+                st.dflash2_accepted += n_cols - 1;
+                if df_fallback {
+                    df_ema = 0.75 * df_ema + 0.25 * (n_cols - 1) as f32;
+                }
+                if df_conf_mode == "ev" && depth <= crate::dflash2::MAX_DRAFTS {
+                    let dms = (draft_s * 1e3) as f32;
+                    let vms = (trunk_s * 1e3) as f32;
+                    // Ignore first-use command-buffer recording spikes (> 25 ms).
+                    if dms < 10.0 {
+                        df_draft_ms_ema = 0.85 * df_draft_ms_ema + 0.15 * dms;
+                    }
+                    if vms < 25.0 {
+                        df_verify_ms_ema[depth] = 0.85 * df_verify_ms_ema[depth] + 0.15 * vms;
+                    }
+                    if df_ev_cal && depth > 0 {
+                        // Per-position optional-stopping unbiased calibration:
+                        // positions j < acc were accepted (hit=1); position j == acc (if < depth) was rejected (hit=0).
+                        let acc = n_cols - 1;
+                        let obs = (acc + 1).min(depth).min(margins.len()).min(crate::dflash2::MAX_DRAFTS);
+                        for j in 0..obs {
+                            let hit = if j < acc { 1.0 } else { 0.0 };
+                            df_cal_pred[j] = 0.90 * df_cal_pred[j] + margins[j];
+                            df_cal_hits[j] = 0.90 * df_cal_hits[j] + hit;
+                        }
+                    }
+                }
+            }
             if source == DraftSource::Bridge {
+                let base_acc = v.confirmed.min(mtp_verified);
                 let bridge_extra = v.confirmed.saturating_sub(mtp_verified);
+                if was_dflash2 {
+                    st.dflash2_accepted += base_acc;
+                    if df_fallback {
+                        df_ema = 0.75 * df_ema + 0.25 * base_acc as f32;
+                    }
+                }
                 st.bridge_accepted += bridge_extra;
                 if bridge_extra == 0 {
                     bridge_cooldown = cfg
@@ -523,8 +689,10 @@ pub fn generate_in(
             } else {
                 bridge_cooldown = bridge_cooldown.saturating_sub(1);
             }
-            if let Some(h) = &mut history {
-                h.observe(n_cols > 1);
+            if !was_dflash2 {
+                if let Some(h) = &mut history {
+                    h.observe(n_cols > 1);
+                }
             }
         }
         eog = v.eog;
@@ -571,7 +739,7 @@ pub fn generate_in(
     sess.fed = pos0;
     sess.seq = seq.clone();
     plan.mark(&mut sess.seq);
-    sess.spec = spec;
+    sess.spec = need_mtp;
     sess.np = np;
     Ok(Generated {
         tokens: seq[np..].to_vec(),

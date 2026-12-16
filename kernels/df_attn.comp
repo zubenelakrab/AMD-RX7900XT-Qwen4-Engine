@@ -1,0 +1,83 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DFlash2 split-K sliding-window causal block GQA attention (16 Q-heads, 2 KV-heads, head_dim=128, block=8).
+// Grid: (4, 8, 8) = (q_group 0..4, block row r 0..8, split s 0..8); local_size_x = 128 (4 waves).
+// Each of the 4 waves in a workgroup owns 1 Q-head (h = q_group * 4 + wave), all sharing the same
+// KV-head (kvh = q_group >> 1) so K/V loads hit L1 cache across 4 Q-heads.
+// Within each wave (32 lanes), lane l owns 4 dims (4*l .. 4*l + 3) of the 128-dim head.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf ctrl;      // ctrl[0]=pos, ctrl[1]=first
+    F32Buf q;         // f32 [8][2048]
+    F32Buf bk;        // f32 [8][256]  block keys
+    F32Buf bv;        // f32 [8][256]  block values
+    F16Buf kring;     // f16 [cap][256] context K ring
+    F16Buf vring;     // f16 [cap][256] context V ring
+    F32Buf part;      // out f32 [16][8][8][130]: [m, s, o[128]]
+    uint cap;         // ring capacity (2112)
+    uint window;      // sliding window - 1 (2047)
+    uint causal;      // 1 = causal within block
+    float scale;      // 1 / sqrt(128)
+} p;
+void main() {
+    uint qg = gl_WorkGroupID.x;      // 0..4 (4 Q-heads per group)
+    uint r = gl_WorkGroupID.y;       // 0..8 (block row)
+    uint split = gl_WorkGroupID.z;   // 0..8 (NSPLITS = 8)
+    uint w = gl_SubgroupID;          // 0..4
+    uint l = gl_SubgroupInvocationID;// 0..32
+    uint h = qg * 4u + w;            // 0..16 Q-head
+    uint kvh = h >> 3;               // 0..2 KV-head (8 Q-heads per KV-head)
+
+    uint pos = p.ctrl.v[0];
+    uint first = p.ctrl.v[1];
+    uint lo = max(first, pos > p.window ? pos - p.window : 0u);
+    uint nctx = pos > lo ? pos - lo : 0u;
+    uint nblk = (p.causal != 0u) ? (r + 1u) : 8u;
+    uint nkeys = nctx + nblk;
+
+    uint per = (nkeys + 7u) >> 3; // ceil(nkeys / 8)
+    uint k0 = split * per;
+    uint k1 = min(k0 + per, nkeys);
+
+    uint qoff = r * 2048u + h * 128u + 4u * l;
+    vec4 qv = vec4(p.q.v[qoff], p.q.v[qoff + 1u], p.q.v[qoff + 2u], p.q.v[qoff + 3u]);
+
+    float m = -3.402823466e38;
+    float s = 0.0;
+    vec4 ov = vec4(0.0);
+
+    for (uint ki = k0; ki < k1; ki++) {
+        vec4 kv, vv;
+        if (ki < nctx) {
+            uint kpos = (lo + ki) % p.cap;
+            uint koff = kpos * 256u + kvh * 128u + 4u * l;
+            kv = vec4(float(p.kring.v[koff]), float(p.kring.v[koff + 1u]),
+                      float(p.kring.v[koff + 2u]), float(p.kring.v[koff + 3u]));
+            vv = vec4(float(p.vring.v[koff]), float(p.vring.v[koff + 1u]),
+                      float(p.vring.v[koff + 2u]), float(p.vring.v[koff + 3u]));
+        } else {
+            uint br = ki - nctx;
+            uint koff = br * 256u + kvh * 128u + 4u * l;
+            kv = vec4(p.bk.v[koff], p.bk.v[koff + 1u], p.bk.v[koff + 2u], p.bk.v[koff + 3u]);
+            vv = vec4(p.bv.v[koff], p.bv.v[koff + 1u], p.bv.v[koff + 2u], p.bv.v[koff + 3u]);
+        }
+        float score = subgroupAdd(dot(qv, kv)) * p.scale;
+        float mn = max(m, score);
+        float al = (s == 0.0) ? 0.0 : exp(m - mn);
+        float pr = exp(score - mn);
+        s = s * al + pr;
+        ov = ov * al + vv * pr;
+        m = mn;
+    }
+
+    uint dst = ((h * 8u + r) * 8u + split) * 130u;
+    if (l == 0u) {
+        p.part.v[dst] = m;
+        p.part.v[dst + 1u] = s;
+    }
+    p.part.v[dst + 2u + 4u * l] = ov.x;
+    p.part.v[dst + 2u + 4u * l + 1u] = ov.y;
+    p.part.v[dst + 2u + 4u * l + 2u] = ov.z;
+    p.part.v[dst + 2u + 4u * l + 3u] = ov.w;
+}

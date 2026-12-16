@@ -108,6 +108,9 @@ impl<'g> Decoder<'g> {
         self.cmd_winq = [const { None }; MAX_COLS];
         self.elog_clear_cmds();
         self.cmd_draft.clear();
+        if let Some(df) = &mut self.dflash2 {
+            df.clear_cmds();
+        }
         self.rerecord()
     }
 

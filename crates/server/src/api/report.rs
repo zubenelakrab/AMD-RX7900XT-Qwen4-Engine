@@ -30,6 +30,8 @@ pub(super) fn timings(s: &GenStats) -> Value {
         "suffix_accepted": s.suffix_accepted,
         "bridge_rounds": s.bridge_rounds,
         "bridge_accepted": s.bridge_accepted,
+        "dflash2_rounds": s.dflash2_rounds,
+        "dflash2_accepted": s.dflash2_accepted,
         "image_n": s.image_n,
         "image_encoded_n": s.image_encoded,
         "image_ms": s.image_s * 1e3,

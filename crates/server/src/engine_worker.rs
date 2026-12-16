@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 pub enum DraftVocab {
     /// Calibrated 40,960-id q4x-pl list (`data/draft_vocab_pl_q4x.u32`).
     Q4xPl,
+    /// Multilingual BPE + code 40,960-id list (`data/draft_vocab_bpe_code.u32`).
+    BpeCode,
     /// Custom `.u32` token-id list loaded from disk.
     Custom { path: String, ids: Vec<u32> },
 }
@@ -29,6 +31,7 @@ impl DraftVocab {
     pub fn label(&self) -> &str {
         match self {
             DraftVocab::Q4xPl => "q4x-pl",
+            DraftVocab::BpeCode => "bpe-code",
             DraftVocab::Custom { path, .. } => path.as_str(),
         }
     }
@@ -57,6 +60,8 @@ pub struct Options {
     pub round_log: Option<std::path::PathBuf>,
     /// Image input (TODO V7): the mmproj file; `None` = text only, nothing of vision is built.
     pub vision: Option<VisionOptions>,
+    /// Optional DFlash2 parallel block-diffusion drafter GGUF.
+    pub dflash2: Option<std::path::PathBuf>,
 }
 
 impl Options {
@@ -75,6 +80,7 @@ impl Options {
             reserve: 1 << 30,
             round_log: None,
             vision: None,
+            dflash2: None,
         }
     }
 }
@@ -186,11 +192,23 @@ fn serve(
         let ids = match &opt.draft_vocab {
             None => spec::draft_vocab(special, opt.shortlist - special.len()),
             Some(DraftVocab::Q4xPl) => spec::draft_vocab_q4x_pl(special, opt.shortlist),
+            Some(DraftVocab::BpeCode) => spec::draft_vocab_bpe_code(special, opt.shortlist),
             Some(DraftVocab::Custom { ids, .. }) => {
                 spec::draft_vocab_from_ids(special, ids, opt.shortlist)
             }
         };
         result = dec.set_shortlist(&ids, 8192).map_err(failure);
+    }
+    if let (Ok(()), Some(df_path)) = (&result, &opt.dflash2) {
+        let df_reserve = opt.reserve.min(256 << 20);
+        match dec.attach_dflash2(df_path, df_reserve) {
+            Ok(()) => eprintln!("engine: DFlash2 drafter attached from {}", df_path.display()),
+            Err(gpu::Error::OutOfBudget { .. }) => eprintln!(
+                "engine: DFlash2 skipped (insufficient VRAM headroom for {}); falling back to MTP",
+                df_path.display()
+            ),
+            Err(e) => result = Err(failure(e)),
+        }
     }
     // the tower's scratch is the prefill scratch: after it exists
     let mut tower: Option<Tower> = None;
@@ -342,6 +360,11 @@ fn serve(
             }
         };
         let cells = tower::cells(&req.images, &rows);
+        let eff_depth = if opt.dflash2.is_some() && !dec.has_dflash2() {
+            spec::Depth::SERVING
+        } else {
+            opt.depth
+        };
         let r = spec::generate_in(
             w,
             &mut dec,
@@ -350,7 +373,7 @@ fn serve(
             Some(&mut rng),
             spec::Config {
                 n: req.max_tokens,
-                depth: opt.depth,
+                depth: eff_depth,
                 suffix: opt.suffix,
                 images: &cells,
                 params: SampleParams {
@@ -395,6 +418,8 @@ fn serve(
                     suffix_accepted: s.suffix_accepted,
                     bridge_rounds: s.bridge_rounds,
                     bridge_accepted: s.bridge_accepted,
+                    dflash2_rounds: s.dflash2_rounds,
+                    dflash2_accepted: s.dflash2_accepted,
                     eog: g.eog,
                     load_s,
                     first_s: s.first_s,

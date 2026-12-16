@@ -275,6 +275,10 @@ pub struct Decoder<'g> {
     host: HostTimes,
     /// Expert-overlap telemetry ([`Decoder::set_expert_log`]); `None` = off.
     elog: Option<experts::ExpertLog<'g>>,
+    /// Optional DFlash2 parallel block-diffusion drafter ([`Decoder::attach_dflash2`]).
+    dflash2: Option<Box<crate::dflash2::Dflash2<'g>>>,
+    /// Pending committed target feature rows `(source, pos0, count)` awaiting DFlash2 injection.
+    df_pending: Option<(crate::dflash2::FeatSrc, u32, u32)>,
 }
 
 /// Host time inside the decoder that [`gpu::HostClock`] does not show (TODO B4). Cumulative over the
@@ -329,6 +333,86 @@ impl<'g> Decoder<'g> {
         self.gpu.clock()
     }
 
+    /// Whether a DFlash2 parallel block-diffusion drafter is attached.
+    pub fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Loads and attaches a DFlash2 GGUF drafter, re-recording trunk command buffers with
+    /// target feature capture hooks at layers `[20, 24, 28, 32, 36]`.
+    pub fn attach_dflash2(&mut self, path: &std::path::Path, reserve: u64) -> Result<()> {
+        if let Some(old) = self.dflash2.take() {
+            old.destroy(self.gpu);
+        }
+        self.df_pending = None;
+        // Checkpoint slot byte size changes when ctx_ring is included.
+        for s in self.slots.drain(..) {
+            self.gpu.free(s.buf);
+        }
+        for b in self.slot_free.drain(..) {
+            self.gpu.free(b);
+        }
+        let df = crate::dflash2::Dflash2::load(self.gpu, path, self.ple.emb_ty, reserve)?;
+        self.dflash2 = Some(Box::new(df));
+        self.rerecord_all()?;
+        Ok(())
+    }
+
+    /// Injects any pending committed step/window feature rows into DFlash2 before their capture
+    /// buffer is overwritten or a checkpoint is taken.
+    pub(super) fn dflash2_flush_pending(&mut self) -> Result<()> {
+        let Some((src, pos0, n)) = self.df_pending.take() else {
+            return Ok(());
+        };
+        if let Some(df) = self.dflash2.as_mut() {
+            df.inject_f32(self.gpu, &self.k.mv, src, pos0, n)?;
+        }
+        Ok(())
+    }
+
+    /// Runs DFlash2 (fusing any pending committed feature injection into the same submission)
+    /// and returns up to `n_drafts` (`1..=7`) parallel draft tokens with selector confidences.
+    pub fn dflash2_propose(
+        &mut self,
+        anchor: u32,
+        pos: u32,
+        n_drafts: usize,
+    ) -> Result<(Vec<crate::dflash2::DflashPick>, Option<gpu::Timings>)> {
+        assert_eq!(self.awaiting, 0, "accept() the last window first");
+        {
+            let (t, g) = (std::time::Instant::now(), self.gpu.clock());
+            self.shortlist_sync()?;
+            self.host.sync_s += t.elapsed().as_secs_f64();
+            self.host.sync_gpu += self.gpu.clock() - g;
+        }
+        let (head_w, head_rows, head_map, active_vocab) = match &self.short {
+            Some(sl) => {
+                let ring = sl.cap - sl.n_static;
+                let active = sl.n_static + sl.next.min(ring);
+                (sl.head.addr, sl.cap, sl.map.addr, active)
+            }
+            None => (self.head.w, N_VOCAB, 0, N_VOCAB),
+        };
+        let pending = self.df_pending.take();
+        let df = self.dflash2.as_mut().expect("dflash2 not attached");
+        df.propose(
+            self.gpu,
+            &self.k.mv,
+            self.ple.emb,
+            self.head.ty,
+            head_w,
+            head_rows,
+            head_map,
+            active_vocab,
+            anchor,
+            pos,
+            n_drafts,
+            pending,
+            self.timed,
+            self.span,
+        )
+    }
+
     pub fn destroy(mut self) {
         let g = self.gpu;
         self.cmd = None;
@@ -338,6 +422,9 @@ impl<'g> Decoder<'g> {
         self.cmd_winq = [const { None }; MAX_COLS];
         self.cmd_flush = None;
         self.cmd_draft.clear();
+        if let Some(df) = self.dflash2.take() {
+            df.destroy(g);
+        }
         self.elog_destroy();
         g.free(self.step);
         if let Some(b) = self.mpos.take() {

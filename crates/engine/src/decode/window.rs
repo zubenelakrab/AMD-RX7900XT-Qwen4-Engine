@@ -93,6 +93,9 @@ impl<'g> Decoder<'g> {
                 r.barrier();
                 cur = 1 - cur;
                 if side == 0 {
+                    if let (Some(df), Some(slot)) = (&self.dflash2, crate::dflash2::target_slot(il)) {
+                        df.record_capture_f32(&mut r, s.mixed, cols, slot, crate::dflash2::FeatSrc::Win);
+                    }
                     match &l.mixer {
                         Mixer::Gdn(..) if !on("gdn") => {}
                         Mixer::Attn(..) if !on("attn") => {}
@@ -258,6 +261,7 @@ impl<'g> Decoder<'g> {
         );
         assert_eq!(ples.len(), cols * 2048);
         assert_eq!(self.awaiting, 0, "accept() the previous window first");
+        self.dflash2_flush_pending()?;
         self.tier_before(tier::TRUNK, pos, cols as u32)?;
         let quiet = params.is_none();
         if quiet && self.cmd_winq[cols - 1].is_none() {
@@ -324,6 +328,9 @@ impl<'g> Decoder<'g> {
                 pos0: self.win_pos,
                 n,
             };
+            if self.dflash2.is_some() {
+                self.df_pending = Some((crate::dflash2::FeatSrc::Win, self.win_pos, n));
+            }
         }
     }
 

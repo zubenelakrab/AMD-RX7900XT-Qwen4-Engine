@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DFlash2 block embedding + initial layer-0 attn_norm for 8 rows:
+//   row 0: token_embd[ctrl.anchor]; rows 1..8: token_embd[mask_id].
+// Supports Q5_K (EMB_BF16 == 0) and BF16 (EMB_BF16 == 1) target token_embd, matching embed.comp.
+// Grid: (8, 1, 1), local_size_x = 256 (8 dims per thread, aligned to Q5_K 256-elem superblocks).
+#include "common.glsl"
+#include "kquant.glsl"
+layout(constant_id = 0) const uint EMB_BF16 = 0u;
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf ctrl;   // [0]=pos, [1]=first, [2]=anchor, [3]=n_drafts
+    U8Buf emb;     // target token_embd (Q5_K: 1408 B/row, BF16: 4096 B/row)
+    F32Buf norm0;  // blk.0.attn_norm.weight [2048]
+    F32Buf x;      // out residual [8][2048]
+    F32Buf h;      // out normed [8][2048]
+    uint mask_id;
+    float eps;
+} p;
+shared float red[8];
+
+float dequant_emb(uint tok, uint sb, uint j) {
+    uint i = sb * 256u + j;
+    if (EMB_BF16 != 0u) {
+        U8Buf b = U8Buf(uint64_t(p.emb) + uint64_t(tok) * 4096ul + uint64_t(i) * 2ul);
+        uint hv = uint(b.v[0]) | (uint(b.v[1]) << 8);
+        return uintBitsToFloat(hv << 16);
+    } else {
+        uint64_t row = uint64_t(p.emb) + uint64_t(tok) * 1408ul + uint64_t(sb) * 176ul;
+        U8Buf b = U8Buf(row);
+        uint w0 = uint(b.v[0]) | (uint(b.v[1]) << 8) | (uint(b.v[2]) << 16) | (uint(b.v[3]) << 24);
+        vec2 dm = unpackHalf2x16(w0);
+        uint sc[3];
+        [[unroll]] for (uint k = 0u; k < 3u; k++) {
+            uint o = 4u + 4u * k;
+            sc[k] = uint(b.v[o]) | (uint(b.v[o + 1u]) << 8) | (uint(b.v[o + 2u]) << 16) | (uint(b.v[o + 3u]) << 24);
+        }
+        uint P_ = j >> 6, half_ = (j >> 5) & 1u, l = j & 31u;
+        uint qs = uint(b.v[48u + 32u * P_ + l]);
+        uint qh = uint(b.v[16u + l]);
+        uint q = (half_ == 0u ? (qs & 15u) : (qs >> 4)) | (((qh >> (2u * P_ + half_)) & 1u) << 4);
+        uvec2 sm = scale_min_k4(2u * P_ + half_, sc);
+        return (dm.x * float(sm.x)) * float(q) - (dm.y * float(sm.y));
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x; // 0..8
+    uint j = gl_LocalInvocationIndex; // 0..256
+    uint tok = (row == 0u) ? p.ctrl.v[2] : p.mask_id;
+    float v[8];
+    float ss = 0.0;
+    [[unroll]] for (uint sb = 0u; sb < 8u; sb++) {
+        v[sb] = dequant_emb(tok, sb, j);
+        ss += v[sb] * v[sb];
+    }
+    float ws = subgroupAdd(ss);
+    if (subgroupElect()) red[gl_SubgroupID] = ws;
+    barrier();
+    float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = inversesqrt(tot * (1.0 / 2048.0) + p.eps);
+    [[unroll]] for (uint sb = 0u; sb < 8u; sb++) {
+        uint c = sb * 256u + j;
+        uint o = row * 2048u + c;
+        p.x.v[o] = v[sb];
+        p.h.v[o] = v[sb] * inv * p.norm0.v[c];
+    }
+}

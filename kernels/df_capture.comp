@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Captures target hc_mixed [n][2048] (f32) into DFlash2 feature buffer [n][5 * 2048] at feature slot `slot`.
+// DST_F16 = 0: f32 destination (decode step / window); DST_F16 = 1: f16 destination (prefill chunk).
+// Grid: (8, n, 1), local_size_x = 256 (8 * 256 = 2048 channels per row).
+#include "common.glsl"
+layout(constant_id = 0) const uint DST_F16 = 0u;
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf src;     // f32 [src_off + n][2048]
+    uint64_t dst;   // f32 or f16 [n][10240]
+    uint src_off;   // first row to read from src
+    uint slot;      // 0..5
+} p;
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    float v = p.src.v[(p.src_off + row) * 2048u + c];
+    uint o = row * 10240u + p.slot * 2048u + c;
+    if (DST_F16 != 0u) {
+        F16Buf(p.dst).v[o] = float16_t(v);
+    } else {
+        F32Buf(p.dst).v[o] = v;
+    }
+}

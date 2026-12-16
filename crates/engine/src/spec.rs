@@ -60,6 +60,12 @@ static DRAFT_VOCAB: &[u8] = include_bytes!("../../../data/draft_vocab.u32");
 /// or `AMD_ENGINE_DRAFT_VOCAB=q4x-pl`.
 static DRAFT_VOCAB_Q4X_PL: &[u8] = include_bytes!("../../../data/draft_vocab_pl_q4x.u32");
 
+/// Multilingual BPE + code 40,960-token draft shortlist (`data/draft_vocab_bpe_code.u32`):
+/// all special ids (>= 248,044), Qwen4's top-32K multilingual BPE merge-rank tokens (bytes, English,
+/// Spanish, European, code, math), plus top code/JSON corpus tokens. Opt-in via `--draft-vocab bpe-code`
+/// or `AMD_ENGINE_DRAFT_VOCAB=bpe-code`.
+static DRAFT_VOCAB_BPE_CODE: &[u8] = include_bytes!("../../../data/draft_vocab_bpe_code.u32");
+
 /// The default draft shortlist (TODO 6.2): every control token (`special`, e.g. the end-of-turn and
 /// thinking / tool tags — the frequency list comes from plain text and has none), then the `n` most
 /// frequent tokens. Give it to [`Decoder::set_shortlist`].
@@ -69,6 +75,9 @@ pub fn draft_vocab(special: &[u32], n: usize) -> Vec<u32> {
         if !spec.is_empty() && !spec.eq_ignore_ascii_case("stock") {
             if spec.eq_ignore_ascii_case("q4x-pl") {
                 return draft_vocab_q4x_pl(special, n);
+            }
+            if spec.eq_ignore_ascii_case("bpe-code") {
+                return draft_vocab_bpe_code(special, n);
             }
             let b = std::fs::read(spec)
                 .unwrap_or_else(|e| panic!("AMD_ENGINE_DRAFT_VOCAB={spec}: {e}"));
@@ -122,6 +131,12 @@ pub fn parse_draft_vocab_bytes(raw: &[u8]) -> std::result::Result<Vec<u32>, Stri
 /// Opt-in calibrated q4x-pl draft shortlist (K-285), capped at `limit` unique tokens.
 pub fn draft_vocab_q4x_pl(special: &[u32], limit: usize) -> Vec<u32> {
     let ids = parse_draft_vocab_bytes(DRAFT_VOCAB_Q4X_PL).expect("embedded q4x-pl draft vocab");
+    draft_vocab_from_ids(special, &ids, limit)
+}
+
+/// Opt-in multilingual BPE + code 40,960-token draft shortlist, capped at `limit` unique tokens.
+pub fn draft_vocab_bpe_code(special: &[u32], limit: usize) -> Vec<u32> {
+    let ids = parse_draft_vocab_bytes(DRAFT_VOCAB_BPE_CODE).expect("embedded bpe-code draft vocab");
     draft_vocab_from_ids(special, &ids, limit)
 }
 
@@ -303,6 +318,24 @@ mod draft_vocab_tests {
         let merged = draft_vocab_q4x_pl(&special, 40960);
         assert_eq!(merged.len(), 40960);
         assert_eq!((merged.len() as u32 + 8192) % crate::sample::SLICE, 0);
+    }
+
+    #[test]
+    fn bpe_code_shortlist_is_valid_exact_40960() {
+        let raw_ids = parse_draft_vocab_bytes(DRAFT_VOCAB_BPE_CODE).unwrap();
+        assert_eq!(raw_ids.len(), 40960);
+        let mut seen = vec![false; N_VOCAB as usize];
+        for &id in &raw_ids {
+            assert!(id < N_VOCAB, "token id {id} out of vocab range");
+            assert!(!seen[id as usize], "duplicate token id {id} in bpe-code");
+            seen[id as usize] = true;
+        }
+        for id in 248_044..N_VOCAB {
+            assert!(seen[id as usize], "missing special token id {id}");
+        }
+        for id in 0..32_768u32 {
+            assert!(seen[id as usize], "missing multilingual BPE token id {id}");
+        }
     }
 
     #[test]

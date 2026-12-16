@@ -52,10 +52,13 @@ pub struct Stats {
     /// (TODO C3; included in `rounds`, `drafted`, `accepted`).
     pub suffix_rounds: usize,
     pub suffix_accepted: usize,
-    /// Rounds where DraftBridge extended MTP drafts with a suffix-index continuation, and how many
-    /// extra bridged suffix tokens beyond the MTP prefix were accepted.
+    /// Rounds where DraftBridge extended MTP or DFlash2 drafts with a suffix-index continuation,
+    /// and how many extra bridged suffix tokens beyond the base prefix were accepted.
     pub bridge_rounds: usize,
     pub bridge_accepted: usize,
+    /// Rounds drafted by the DFlash2 parallel block-diffusion drafter and their accepted drafts.
+    pub dflash2_rounds: usize,
+    pub dflash2_accepted: usize,
     /// What the generation has measured of its draft positions' acceptance, and the depth cap it
     /// follows (only read with an adaptive [`Depth`], where it cannot change the tokens).
     pub adapt: Ctrl,
@@ -72,8 +75,10 @@ pub enum DraftSource {
     Mtp,
     /// The request-local suffix index (TODO C3).
     Suffix,
-    /// MTP drafts extended into the verify window by DraftBridge (arXiv:2612.23924).
+    /// MTP or DFlash2 drafts extended into the verify window by DraftBridge (arXiv:2612.23924).
     Bridge,
+    /// The DFlash2 parallel block-diffusion drafter.
+    Dflash2,
 }
 
 impl DraftSource {
@@ -83,6 +88,7 @@ impl DraftSource {
             DraftSource::Mtp => "mtp",
             DraftSource::Suffix => "suffix",
             DraftSource::Bridge => "bridge",
+            DraftSource::Dflash2 => "dflash2",
         }
     }
 }

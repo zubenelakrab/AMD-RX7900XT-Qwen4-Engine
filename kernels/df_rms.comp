@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DFlash2 per-row 2048-dim RMSNorm: out[r] = rms_norm(x[r], eps) * w.
+// When `ring != 0`, also writes float16_t(out[r]) to ring[((pos0 + r) % ring_cap) * 2048 ..].
+// Grid: (n, 1, 1), local_size_x = 256 (8 values per thread).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf x;
+    F32Buf w;
+    F32Buf outv;
+    uint64_t ring;
+    uint64_t pos_buf; // optional ctrl buffer: if != 0, reads base pos from U32Buf(pos_buf).v[19]
+    uint pos0;
+    uint ring_cap;
+    float eps;
+    uint pad;
+} p;
+shared float red[8];
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationIndex;
+    float v[8];
+    float ss = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint c = t + 256u * i;
+        v[i] = p.x.v[r * 2048u + c];
+        ss += v[i] * v[i];
+    }
+    float ws = subgroupAdd(ss);
+    if (subgroupElect()) red[gl_SubgroupID] = ws;
+    barrier();
+    float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = inversesqrt(tot * (1.0 / 2048.0) + p.eps);
+    uint base_pos = (p.pos_buf != 0ul) ? U32Buf(p.pos_buf).v[19] : p.pos0;
+    uint ring_row = (p.ring != 0ul && p.ring_cap > 0u) ? ((base_pos + r) % p.ring_cap) : 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint c = t + 256u * i;
+        float y = v[i] * inv * p.w.v[c];
+        p.outv.v[r * 2048u + c] = y;
+        if (p.ring != 0ul) {
+            F16Buf(p.ring).v[ring_row * 2048u + c] = float16_t(y);
+        }
+    }
+}

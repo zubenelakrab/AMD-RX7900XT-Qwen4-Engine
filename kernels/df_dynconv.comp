@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DFlash2 two-tap grouped dynamic convolution over the 8-row block (hidden=2048, group=16, groups=128).
+// MODE = 0 (pre-sublayer, side = 0):
+//   outv[t][c] = (b0[c] + cf0[g]) * inp[t][c] + (t > 0 ? (b1[c] + cf1[g]) * inp[t-1][c] : 0)
+//   Grid: (8, 1, 1), local_size_x = 256 (row t = gl_WorkGroupID.x, 8 channels/thread).
+// MODE = 1 (fused post-sublayer side = 1 + residual add + next RMSNorm):
+//   x[t][c] += dynconv(inp, side=1); outv[t][c] = rms_norm(x[t], eps) * w[c]
+//   Grid: (8, 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(constant_id = 0) const uint MODE = 0u;
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf inp;    // [8][2048] (h for MODE=0, y for MODE=1)
+    F32Buf coef;   // [8][512]  [side:2][tap:2][group:128]
+    F32Buf base;   // [2][2][2048] [side:2][tap:2][hidden:2048]
+    F32Buf x;      // [8][2048] residual (in/out for MODE=1, unused for MODE=0)
+    F32Buf w;      // [2048] next norm weight (MODE=1, unused for MODE=0)
+    F32Buf outv;   // [8][2048] (a for MODE=0, next h for MODE=1)
+    float eps;
+    uint pad;
+} p;
+shared float red[8];
+void main() {
+    uint t = gl_WorkGroupID.x; // 0..8
+    uint tid = gl_LocalInvocationIndex; // 0..256
+    uint side = (MODE == 0u) ? 0u : 1u;
+    uint cf_base = t * 512u + side * 256u;
+    uint b_base = side * 4096u;
+    float vals[8];
+    float ss = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint c = tid + 256u * i;
+        uint g = c >> 4; // c / 16
+        uint o = t * 2048u + c;
+        float y = (p.base.v[b_base + c] + p.coef.v[cf_base + g]) * p.inp.v[o];
+        if (t > 0u) {
+            y += (p.base.v[b_base + 2048u + c] + p.coef.v[cf_base + 128u + g]) * p.inp.v[o - 2048u];
+        }
+        if (MODE == 0u) {
+            p.outv.v[o] = y;
+        } else {
+            float xv = p.x.v[o] + y;
+            p.x.v[o] = xv;
+            vals[i] = xv;
+            ss += xv * xv;
+        }
+    }
+    if (MODE != 0u) {
+        float ws = subgroupAdd(ss);
+        if (subgroupElect()) red[gl_SubgroupID] = ws;
+        barrier();
+        float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+        float inv = inversesqrt(tot * (1.0 / 2048.0) + p.eps);
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint c = tid + 256u * i;
+            p.outv.v[t * 2048u + c] = vals[i] * inv * p.w.v[c];
+        }
+    }
+}

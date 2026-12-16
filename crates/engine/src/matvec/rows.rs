@@ -420,7 +420,7 @@ impl Shapes {
             (GgmlType::Q6_K, 2048) if rows >= 64 && self.mvd_q6_k.0 => Some(DenseRows {
                 name: "mvd_q6_k",
                 spv: kernels::MVD_Q6_K,
-                rpg: self.mvd6_rpg,
+                rpg: self.mvd6_rpg.min(rows.div_ceil(84).next_multiple_of(4).max(4)),
                 wg: 64,
                 wave: self.wave,
             }),
@@ -431,13 +431,26 @@ impl Shapes {
                 wg: 128,
                 wave: self.wave,
             }),
+            (GgmlType::Q6_K, 6144) if rows >= 64 && self.mvd_q6_k.1 => Some(DenseRows {
+                name: "mvd_q6_k_wide",
+                spv: kernels::MVD_Q6_K_WIDE,
+                rpg: 16,
+                wg: 192,
+                wave: self.wave,
+            }),
             (GgmlType::Q4_K, 2048) if rows >= 64 && self.mvd_q4_k.0 => Some(DenseRows {
                 name: "mvd_q4_k",
                 spv: kernels::MVD_Q4_K,
-                rpg: if rows <= 8192 {
-                    self.mvd_d2048_8k_rpg.unwrap_or(self.mvd_d2048_rpg)
+                rpg: if rows == 6144 {
+                    // 6144 / 76 = 81 WGs <= 84 CUs: fits gate + up in 2.0 exact waves (zero tail wave).
+                    76
                 } else {
-                    self.mvd_d2048_rpg
+                    (if rows <= 8192 {
+                        self.mvd_d2048_8k_rpg.unwrap_or(self.mvd_d2048_rpg)
+                    } else {
+                        self.mvd_d2048_rpg
+                    })
+                    .min(rows.div_ceil(84).next_multiple_of(4).max(4))
                 },
                 wg: 64,
                 wave: self.wave,
@@ -447,6 +460,20 @@ impl Shapes {
                 spv: kernels::MVD_Q4_K,
                 rpg: self.mvd_d4096_rpg.min(64),
                 wg: 128,
+                wave: self.wave,
+            }),
+            (GgmlType::Q4_K, 6144) if rows >= 64 && self.mvd_q4_k.1 => Some(DenseRows {
+                name: "mvd_q4_k_wide",
+                spv: kernels::MVD_Q4_K_WIDE,
+                rpg: 16,
+                wg: 192,
+                wave: self.wave,
+            }),
+            (GgmlType::Q4_K, 10240) if rows >= 64 && self.mvd_q4_k.1 => Some(DenseRows {
+                name: "mvd_q4_k_wide",
+                spv: kernels::MVD_Q4_K_WIDE,
+                rpg: 16,
+                wg: 320,
                 wave: self.wave,
             }),
             (GgmlType::IQ4_XS, 2048) if rows >= 64 && self.mvd_iq4_xs.0 => Some(DenseRows {

@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Merges the 8 splits of df_attn into out [8][2048].
+// Grid: (16, 8, 1) = (head h 0..16, block row r 0..8); local_size_x = 128 (1 dim per thread).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf part;   // [16][8][8][130]
+    F32Buf outv;   // [8][2048]
+} p;
+shared float sm[8];
+shared float ss[8];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint r = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationIndex; // 0..128
+    uint base = (h * 8u + r) * 8u * 130u;
+    if (d < 8u) {
+        sm[d] = p.part.v[base + d * 130u];
+        ss[d] = p.part.v[base + d * 130u + 1u];
+    }
+    barrier();
+    float mx = -3.402823466e38;
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        if (ss[s] > 0.0) mx = max(mx, sm[s]);
+    }
+    float sum_s = 0.0;
+    float acc = 0.0;
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        if (ss[s] > 0.0) {
+            float f = exp(sm[s] - mx);
+            sum_s += ss[s] * f;
+            acc += p.part.v[base + s * 130u + 2u + d] * f;
+        }
+    }
+    p.outv.v[r * 2048u + h * 128u + d] = (sum_s > 0.0) ? (acc / sum_s) : 0.0;
+}

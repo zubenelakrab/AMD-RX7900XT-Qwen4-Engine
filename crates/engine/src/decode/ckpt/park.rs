@@ -61,6 +61,8 @@ impl<'g> Decoder<'g> {
         let slot_size = self.slots[slot_idx].buf.size;
         let slot_h_src = self.slots[slot_idx].h_src;
         let slot_mtp_pos = self.slots[slot_idx].mtp_pos;
+        let slot_df_first = self.slots[slot_idx].df_first;
+        let slot_df_valid = self.slots[slot_idx].df_valid;
         let c = self.cache_layout();
         let (cells, pooled) = self.parked_cache_layout(len);
         let n = 2 * cells + pooled;
@@ -133,6 +135,8 @@ impl<'g> Decoder<'g> {
                 len,
                 h_src: slot_h_src,
                 mtp_pos: slot_mtp_pos,
+                df_first: slot_df_first,
+                df_valid: slot_df_valid,
                 buf: slot_buf,
             }],
         })
@@ -419,10 +423,18 @@ impl<'g> Decoder<'g> {
         self.commit = 0;
         self.awaiting = 0;
         self.h_src = HSrc::Lost;
+        self.df_pending = None;
         r?;
+        let (h_src, mtp_pos, df_first, df_valid) = (s.h_src, s.mtp_pos, s.df_first, s.df_valid);
         Self::restore_slot(self.gpu, &self.ckpt_parts(), s)?;
-        self.h_src = s.h_src;
-        self.mtp_pos = s.mtp_pos;
+        self.h_src = h_src;
+        self.mtp_pos = mtp_pos;
+        self.df_pending = None;
+        if let Some(df) = self.dflash2.as_mut() {
+            df.first = df_first;
+            df.valid = df_valid;
+            df.rebuild_from_ctx(self.gpu, &self.k.mv)?;
+        }
         Ok(())
     }
 
@@ -464,6 +476,7 @@ impl<'g> Decoder<'g> {
         self.commit = 0;
         self.awaiting = 0;
         self.h_src = HSrc::Lost;
+        self.df_pending = None;
         for b in p.kv {
             self.gpu.free(b);
         }

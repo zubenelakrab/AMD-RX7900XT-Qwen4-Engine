@@ -11,6 +11,9 @@ impl<'g> Decoder<'g> {
     pub fn set_shortlist(&mut self, ids: &[u32], ring: u32) -> Result<()> {
         self.cmd_draft.clear();
         self.cmd_mtp = None;
+        if let Some(df) = &mut self.dflash2 {
+            df.clear_cmds();
+        }
         if let Some(sl) = self.short.take() {
             self.gpu.free(sl.head);
             self.gpu.free(sl.map);

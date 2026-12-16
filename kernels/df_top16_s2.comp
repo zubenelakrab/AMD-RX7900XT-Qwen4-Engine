@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Batched DFlash2 Top-16 stage 2: merges stage-1 candidates per row into exact top-16 (vals, ids),
+// mapping shortlist slot indices through `map` (when map != 0) back to full vocab token IDs.
+// Grid: (rows, 1, 1), local_size_x = 1024.
+#define SAMPLE_SELECT
+#include "common.glsl"
+#include "sample.glsl"
+layout(local_size_x = 1024) in;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf { uint64_t v[]; };
+layout(push_constant, scalar) uniform P {
+    U64Buf cand;     // u64 [rows][n_cand]
+    F32Buf vals;     // out f32 [rows][16]
+    U32Buf ids;      // out u32 [rows][16]
+    uint64_t map;    // optional u32[n_vocab] shortlist -> vocab id map (0 = identity)
+    uint n_cand;     // groups * 64 (<= 4096)
+    uint pad;
+} p;
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint row = gl_WorkGroupID.x;
+    uint row_off = row * p.n_cand;
+    uint64_t k[4];
+    for (uint i = 0u; i < 4u; i++) {
+        uint idx = lid + 1024u * i;
+        k[i] = idx < p.n_cand ? p.cand.v[row_off + idx] : 0ul;
+    }
+    sample_top64(lid, k);
+    if (lid < 16u) {
+        uint64_t kv = stop[lid];
+        uint slot = sample_tok(kv);
+        uint tok = (p.map != 0ul) ? U32Buf(p.map).v[slot] : slot;
+        p.vals.v[row * 16u + lid] = sample_logit(kv);
+        p.ids.v[row * 16u + lid] = tok;
+    }
+}

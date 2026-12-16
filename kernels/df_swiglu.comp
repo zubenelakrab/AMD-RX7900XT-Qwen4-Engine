@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Elementwise SwiGLU: out[i] = (g[i] / (1 + exp(-g[i]))) * u[i].
+// Grid: (ceil(n / 256), 1, 1), local_size_x = 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf g;
+    F32Buf u;
+    F32Buf outv;
+    uint n;
+    uint pad;
+} p;
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    if (i < p.n) {
+        float gv = p.g.v[i];
+        p.outv.v[i] = (gv / (1.0 + exp(-gv))) * p.u.v[i];
+    }
+}

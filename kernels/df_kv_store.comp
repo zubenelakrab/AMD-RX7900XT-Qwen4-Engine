@@ -1,0 +1,50 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DFlash2 context K/V ring store for one layer:
+//   K = rope(rms_norm(k_raw, k_norm, eps), pos0 + r, theta) -> f16 k_ring[(pos0 + r) % cap]
+//   V = v_raw -> f16 v_ring[(pos0 + r) % cap]
+// Grid: (n, 2, 1) where y = kv_head (0..2); local_size_x = 64 (pair (d, d + 64) per thread).
+#include "common.glsl"
+#include "rope.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf kraw;    // f32 [n][256]
+    F32Buf vraw;    // f32 [n][256]
+    F32Buf knorm;   // f32 [128]
+    F16Buf kring;   // f16 [cap][256]
+    F16Buf vring;   // f16 [cap][256]
+    uint64_t pos_buf; // optional ctrl buffer: if != 0, reads base pos from U32Buf(pos_buf).v[19]
+    uint pos0;
+    uint cap;
+    float theta;
+    float eps;
+} p;
+shared float red[2];
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationIndex; // 0..64
+    uint off = r * 256u + h * 128u;
+    float x0 = p.kraw.v[off + d];
+    float x1 = p.kraw.v[off + d + 64u];
+    float ws = subgroupAdd(x0 * x0 + x1 * x1);
+    if (subgroupElect()) red[gl_SubgroupID] = ws;
+    barrier();
+    float inv = inversesqrt((red[0] + red[1]) * (1.0 / 128.0) + p.eps);
+    x0 = x0 * inv * p.knorm.v[d];
+    x1 = x1 * inv * p.knorm.v[d + 64u];
+
+    uint base_pos = (p.pos_buf != 0ul) ? U32Buf(p.pos_buf).v[19] : p.pos0;
+    uint pos = base_pos + r;
+    float freq = pow(p.theta, -float(2u * d) / 128.0);
+    float sn, cs;
+    sincos_f64(float(pos) * freq, sn, cs);
+    float r0 = x0 * cs - x1 * sn;
+    float r1 = x1 * cs + x0 * sn;
+
+    uint dst = (pos % p.cap) * 256u + h * 128u;
+    p.kring.v[dst + d] = float16_t(r0);
+    p.kring.v[dst + d + 64u] = float16_t(r1);
+    p.vring.v[dst + d] = float16_t(p.vraw.v[off + d]);
+    p.vring.v[dst + d + 64u] = float16_t(p.vraw.v[off + d + 64u]);
+}

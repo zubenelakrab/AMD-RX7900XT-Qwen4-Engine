@@ -13,6 +13,8 @@ pub(super) struct Slot {
     len: u32,
     h_src: HSrc,
     mtp_pos: u32,
+    df_first: u32,
+    df_valid: u32,
     pub(super) buf: Buffer,
 }
 
@@ -89,6 +91,9 @@ impl<'g> Decoder<'g> {
         for b in &self.caches {
             v.push((b, c.ring(), 8 * 128 * 2));
         }
+        if let Some(df) = &self.dflash2 {
+            v.push(df.ckpt_part());
+        }
         v
     }
 
@@ -133,6 +138,7 @@ impl<'g> Decoder<'g> {
             HSrc::Lost => {}
         }
         self.flush()?;
+        self.dflash2_flush_pending()?;
         let buf = match self.slots.iter().position(|s| s.len == len) {
             Some(i) => self.slots.remove(i).buf,
             None => {
@@ -167,10 +173,16 @@ impl<'g> Decoder<'g> {
             self.slot_free.push(buf);
             return Err(e);
         }
+        let (df_first, df_valid) = self
+            .dflash2
+            .as_ref()
+            .map_or((0, 0), |df| (df.first, df.valid));
         let s = Slot {
             len,
             h_src: self.h_src,
             mtp_pos: self.mtp_pos,
+            df_first,
+            df_valid,
             buf,
         };
         let at = self.slots.partition_point(|x| x.len < len);
@@ -217,11 +229,18 @@ impl<'g> Decoder<'g> {
             .iter()
             .find(|s| s.len == len)
             .expect("no checkpoint at this length");
+        let (h_src, mtp_pos, df_first, df_valid) = (s.h_src, s.mtp_pos, s.df_first, s.df_valid);
         Self::restore_slot(self.gpu, &self.ckpt_parts(), s)?;
         self.commit = 0;
         self.awaiting = 0;
-        self.h_src = s.h_src;
-        self.mtp_pos = s.mtp_pos;
+        self.h_src = h_src;
+        self.mtp_pos = mtp_pos;
+        self.df_pending = None;
+        if let Some(df) = self.dflash2.as_mut() {
+            df.first = df_first;
+            df.valid = df_valid;
+            df.rebuild_from_ctx(self.gpu, &self.k.mv)?;
+        }
         Ok(())
     }
 
@@ -252,11 +271,18 @@ impl<'g> Decoder<'g> {
             })?;
             self.tier_prefix(len);
         }
+        let (h_src, mtp_pos, df_first, df_valid) = (s.h_src, s.mtp_pos, s.df_first, s.df_valid);
         Self::restore_slot(self.gpu, &self.ckpt_parts(), s)?;
         self.commit = 0;
         self.awaiting = 0;
-        self.h_src = s.h_src;
-        self.mtp_pos = s.mtp_pos;
+        self.h_src = h_src;
+        self.mtp_pos = mtp_pos;
+        self.df_pending = None;
+        if let Some(df) = self.dflash2.as_mut() {
+            df.first = df_first;
+            df.valid = df_valid;
+            df.rebuild_from_ctx(self.gpu, &self.k.mv)?;
+        }
         Ok(())
     }
 

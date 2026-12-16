@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DFlash2 low-rank candidate path selector (rank=256, top_k=16, up to 7 draft steps).
+// Dequantizes Q4_K codebook rows on the fly (144 bytes per 256-dim token vector).
+// Grid: (1, 1, 1), local_size_x = 256 (8 waves x 32 lanes; 1 thread per rank dimension r in 0..256).
+#include "common.glsl"
+#include "wbuf.glsl"
+#include "kquant.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf ctrl;       // [0]=pos, [1]=first, [2]=anchor, [3]=n_drafts, [4..11]=out_tok, [11..18]=out_conf (f32 bits)
+    F32Buf vals;       // f32 [7][16] top-16 LM head logits
+    U32Buf ids;        // u32 [7][16] top-16 vocab token ids
+    F32Buf hid;        // f32 [7][256] selector_hidden * h
+    U8Buf pred_cb;     // Q4_K [248320][256] (144 B/row) predecessor codebook
+    U8Buf succ_cb;     // Q4_K [248320][256] (144 B/row) successor codebook
+    float softcap;     // 0.0 for Qwen4-35B-A3B
+    uint pad;
+} p;
+
+shared float red[8][16];
+shared float sc_sh[16];
+shared uint prev_tok;
+
+float dequant_q4k_row(U8Buf cb, uint tok, uint r) {
+    uint64_t row = uint64_t(cb) + uint64_t(tok) * 144ul;
+    uvec4 h = W128(row).v[0];
+    vec2 dm = unpackHalf2x16(h.x);
+    uint sc[3] = uint[3](h.y, h.z, h.w);
+    uint P_ = r >> 6;
+    uint half_ = (r >> 5) & 1u;
+    uint l = r & 31u;
+    uint qs = uint(U8Buf(row).v[16u + 32u * P_ + l]);
+    uint q = (half_ == 0u) ? (qs & 15u) : (qs >> 4);
+    uvec2 sm = scale_min_k4(2u * P_ + half_, sc);
+    return (dm.x * float(sm.x)) * float(q) - (dm.y * float(sm.y));
+}
+
+void main() {
+    uint r = gl_LocalInvocationIndex; // 0..256
+    uint w = gl_SubgroupID;           // 0..8
+    uint l = gl_SubgroupInvocationID; // 0..32
+    uint n_drafts = min(p.ctrl.v[3], 7u);
+    if (r == 0u) {
+        prev_tok = p.ctrl.v[2]; // anchor token
+    }
+    barrier();
+
+    for (uint j = 0u; j < n_drafts; j++) {
+        float pr = dequant_q4k_row(p.pred_cb, prev_tok, r);
+        float a = pr * p.hid.v[j * 256u + r];
+        [[unroll]] for (uint c = 0u; c < 16u; c++) {
+            uint tid = p.ids.v[j * 16u + c];
+            float sf = dequant_q4k_row(p.succ_cb, tid, r);
+            float ws = subgroupAdd(a * sf);
+            if (l == 0u) {
+                red[w][c] = ws;
+            }
+        }
+        barrier();
+        if (r < 16u) {
+            float t = red[0][r] + red[1][r] + red[2][r] + red[3][r]
+                    + red[4][r] + red[5][r] + red[6][r] + red[7][r];
+            float z = p.vals.v[j * 16u + r] + t;
+            sc_sh[r] = (p.softcap > 0.0) ? (p.softcap * tanh(z / p.softcap)) : z;
+        }
+        barrier();
+        if (r == 0u) {
+            uint best = 0u;
+            float mx = sc_sh[0];
+            for (uint c = 1u; c < 16u; c++) {
+                if (sc_sh[c] > mx) {
+                    mx = sc_sh[c];
+                    best = c;
+                }
+            }
+            float zs = 0.0;
+            for (uint c = 0u; c < 16u; c++) {
+                zs += exp(sc_sh[c] - mx);
+            }
+            uint chosen = p.ids.v[j * 16u + best];
+            float conf = (zs > 0.0) ? (1.0 / zs) : 0.0;
+            prev_tok = chosen;
+            p.ctrl.v[4u + j] = chosen;
+            p.ctrl.v[11u + j] = floatBitsToUint(conf);
+        }
+        barrier();
+    }
+}

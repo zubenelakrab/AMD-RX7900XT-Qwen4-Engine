@@ -1,0 +1,141 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Rows-walking Q6_K mat-vec for wide K = 6144 (WG = 192, 6 waves/row, 1 stream/WG).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+#define ITER_MAX 16u
+layout(constant_id = 0) const uint NCOL = 1u;
+layout(constant_id = 1) const uint WG = 192u;
+layout(local_size_x_id = 1) in;
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U32V2A2 { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t w;
+    uint64_t x;
+    uint64_t y;
+    uint row_bytes;
+    uint units;
+    uint rows;
+    uint x_div;
+    uint64_t ids;
+    uint64_t w_stride;
+    uint x_stride;
+    uint y_stride;
+    uint x_col;
+    uint y_col;
+    uint64_t lut;
+} p;
+shared float pw[NCOL * ITER_MAX * 6];
+
+void main() {
+    const uint WPR = WG / 32u;
+    uint t = gl_LocalInvocationIndex;
+    uint wave = t >> 5;
+
+    uint sb = t >> 3;
+    uint n = (t >> 2) & 1u;
+    uint c4 = t & 3u;
+    uint l0 = 8u * c4;
+    uint is = c4 >> 1;
+    uint e0 = (256u * sb + 128u * n + l0) >> 2;
+
+    const uint NCOL_F32 = NCOL <= 4u ? NCOL : 1u;
+    const uint NCOL_F16 = NCOL > 4u ? NCOL : 1u;
+    vec4 xr[NCOL_F32][8];
+    uvec2 xh[NCOL_F16][8];
+    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+        XV4 xb = XV4(p.x + uint64_t(4u * c * p.x_col));
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            vec4 v0 = xb.v[e0 + 8u * k];
+            vec4 v1 = xb.v[e0 + 8u * k + 1u];
+            if (NCOL <= 4u) {
+                xr[c][2u * k]      = v0;
+                xr[c][2u * k + 1u] = v1;
+            } else {
+                xh[c][2u * k]      = pack_f16v4(v0);
+                xh[c][2u * k + 1u] = pack_f16v4(v1);
+            }
+        }
+    }
+
+    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
+    uint64_t wa = p.w + uint64_t(210u * sb);
+    uint off_qa = 64u * n + l0;
+    uint off_qb = 64u * n + 32u + l0;
+    uint off_qh = 128u + 32u * n + l0;
+    uint off_sc = 192u + 8u * n;
+
+    for (uint i = 0u; i < rpg; i++) {
+        uint row = r0 + i;
+        float a[NCOL];
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
+        if (row < rend) {
+            uint64_t ra = wa + uint64_t(row) * uint64_t(p.row_bytes);
+            uvec2 qa = U32V2A2(ra + uint64_t(off_qa)).v[0];
+            uvec2 qb = U32V2A2(ra + uint64_t(off_qb)).v[0];
+            uvec2 qh = U32V2A2(ra + uint64_t(off_qh)).v[0];
+            uvec2 sc = U32V2A2(ra + uint64_t(off_sc)).v[0];
+            float d = unpackHalf2x16(uint(W16(ra + 208u).v[0])).x;
+            uint scw[2] = uint[2](sc.x, sc.y);
+            if (NCOL <= 4u) {
+                precise float r[NCOL];
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) r[c] = 0.0;
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uint sidx = is + 2u * k;
+                    float s = float(bitfieldExtract(int(scw[sidx >> 2]), int(8u * (sidx & 3u)), 8));
+                    uvec2 ql = (k & 1u) == 0u ? qa : qb;
+                    uint sh = (k >> 1) * 4u;
+                    uint qsh = 2u * k;
+                    uint p0 = ((ql.x >> sh) & 0x0F0F0F0Fu) | (((qh.x >> qsh) & 0x03030303u) << 4);
+                    uint p1 = ((ql.y >> sh) & 0x0F0F0F0Fu) | (((qh.y >> qsh) & 0x03030303u) << 4);
+                    vec4 q0 = vec4(p0 & 255u, (p0 >> 8) & 255u, (p0 >> 16) & 255u, p0 >> 24) - 32.0;
+                    vec4 q1 = vec4(p1 & 255u, (p1 >> 8) & 255u, (p1 >> 16) & 255u, p1 >> 24) - 32.0;
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                        r[c] += s * (dot(q0, xr[c][2u * k]) + dot(q1, xr[c][2u * k + 1u]));
+                    }
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * r[c];
+            } else {
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uint sidx = is + 2u * k;
+                    float s = float(bitfieldExtract(int(scw[sidx >> 2]), int(8u * (sidx & 3u)), 8)) * 32.0;
+                    uvec2 ql = (k & 1u) == 0u ? qa : qb;
+                    uint sh = (k >> 1) * 4u;
+                    uint qsh = 2u * k;
+                    uint p0 = ((ql.x >> sh) & 0x0F0F0F0Fu) | (((qh.x >> qsh) & 0x03030303u) << 4);
+                    uint p1 = ((ql.y >> sh) & 0x0F0F0F0Fu) | (((qh.y >> qsh) & 0x03030303u) << 4);
+                    f16vec2 q0a = (f16vec2(float16_t(p0 & 255u), float16_t((p0 >> 8) & 255u)) - float16_t(32.0)) * float16_t(0.03125);
+                    f16vec2 q0b = (f16vec2(float16_t((p0 >> 16) & 255u), float16_t(p0 >> 24)) - float16_t(32.0)) * float16_t(0.03125);
+                    f16vec2 q1a = (f16vec2(float16_t(p1 & 255u), float16_t((p1 >> 8) & 255u)) - float16_t(32.0)) * float16_t(0.03125);
+                    f16vec2 q1b = (f16vec2(float16_t((p1 >> 16) & 255u), float16_t(p1 >> 24)) - float16_t(32.0)) * float16_t(0.03125);
+                    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+                        f16vec2 t2 = q0a * unpackFloat2x16(xh[c][2u * k].x);
+                        t2 = fma(q0b, unpackFloat2x16(xh[c][2u * k].y), t2);
+                        t2 = fma(q1a, unpackFloat2x16(xh[c][2u * k + 1u].x), t2);
+                        t2 = fma(q1b, unpackFloat2x16(xh[c][2u * k + 1u].y), t2);
+                        a[c] = fma(s, float(t2.x) + float(t2.y), a[c]);
+                    }
+                }
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = d * a[c];
+            }
+        }
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+            float v = a[c];
+            for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+            if ((t & 31u) == 0u) pw[(c * ITER_MAX + i) * WPR + wave] = v;
+        }
+    }
+    barrier();
+    if (t < rpg && r0 + t < rend) {
+        uint row = r0 + t;
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+            uint o = (c * ITER_MAX + t) * WPR;
+            float sum = 0.0;
+            [[unroll]] for (uint w = 0u; w < WPR; w++) sum += pw[o + w];
+            F32Buf(p.y).v[c * p.y_col + row] = sum;
+        }
+    }
+}

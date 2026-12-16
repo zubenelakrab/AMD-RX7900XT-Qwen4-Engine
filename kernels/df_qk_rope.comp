@@ -1,0 +1,49 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DFlash2 per-head 128-dim Q/K RMSNorm + exact f64 NeoX RoPE for 8 block rows.
+// Grid: (8, 18, 1): x = block row r (0..8), y = head h (0..16 Q-heads, 16..18 K-heads).
+// local_size_x = 64: thread d handles pair (d, d + 64) of the 128-dim head.
+#include "common.glsl"
+#include "rope.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf ctrl;    // ctrl[0] = pos (position of block row 0)
+    F32Buf q;       // f32 [8][2048] in-place
+    F32Buf k;       // f32 [8][256]  in-place
+    F32Buf qnorm;   // f32 [128]
+    F32Buf knorm;   // f32 [128]
+    float theta;
+    float eps;
+} p;
+shared float red[2];
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationIndex; // 0..64
+    bool is_q = h < 16u;
+    uint off = is_q ? (r * 2048u + h * 128u) : (r * 256u + (h - 16u) * 128u);
+    float x0 = is_q ? p.q.v[off + d] : p.k.v[off + d];
+    float x1 = is_q ? p.q.v[off + d + 64u] : p.k.v[off + d + 64u];
+    float ws = subgroupAdd(x0 * x0 + x1 * x1);
+    if (subgroupElect()) red[gl_SubgroupID] = ws;
+    barrier();
+    float inv = inversesqrt((red[0] + red[1]) * (1.0 / 128.0) + p.eps);
+    float w0 = is_q ? p.qnorm.v[d] : p.knorm.v[d];
+    float w1 = is_q ? p.qnorm.v[d + 64u] : p.knorm.v[d + 64u];
+    x0 = x0 * inv * w0;
+    x1 = x1 * inv * w1;
+
+    uint pos = p.ctrl.v[0] + r;
+    float freq = pow(p.theta, -float(2u * d) / 128.0);
+    float sn, cs;
+    sincos_f64(float(pos) * freq, sn, cs);
+    float r0 = x0 * cs - x1 * sn;
+    float r1 = x1 * cs + x0 * sn;
+    if (is_q) {
+        p.q.v[off + d] = r0;
+        p.q.v[off + d + 64u] = r1;
+    } else {
+        p.k.v[off + d] = r0;
+        p.k.v[off + d + 64u] = r1;
+    }
+}

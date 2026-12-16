@@ -9,6 +9,7 @@
 
 pub mod attn;
 pub mod decode;
+pub mod dflash2;
 pub mod gdn;
 pub mod gemm;
 pub mod hc;

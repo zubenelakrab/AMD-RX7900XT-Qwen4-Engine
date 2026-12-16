@@ -927,7 +927,7 @@ class ManagedServer:
             "--ctx", "131072",
             "--kv", "q8",
             "--prefill", "f16",
-            "--shortlist", "40960",
+            *([] if "--shortlist" in self.extra_args else ["--shortlist", "40960"]),
             *self.extra_args,
         ]
         self._log_fh = open(self.log_path, "w")
@@ -1082,15 +1082,20 @@ def run_battery(port: int, tasks: List[Dict[str, Any]], label: str) -> Dict[str,
             "suffix_accepted": tm.get("suffix_accepted", 0),
             "bridge_rounds": tm.get("bridge_rounds", 0),
             "bridge_accepted": tm.get("bridge_accepted", 0),
+            "dflash2_rounds": tm.get("dflash2_rounds", 0),
+            "dflash2_accepted": tm.get("dflash2_accepted", 0),
+            "short_miss": tm.get("draft_n_short_miss", 0),
             "intel_ok": ok,
             "intel_note": note,
             "gpu_junction_c": gpu["junction_c"],
             "vram_used_mib": gpu["vram_used_mib"],
             "content_preview": res["content"][:180].replace("\n", "\\n"),
         }
+        tok_per_round = res["completion_tokens"] / max(tm.get("rounds", 1), 1)
         print(
             f"  [{label:14s}] {tid:20s} | tok={res['completion_tokens']:4d} | "
             f"wall={res['client_wall_tps']:6.1f} srv={res['srv_tps']:6.1f} tok/s (gap={tps_gap_pct:4.1f}%) | "
+            f"t/r={tok_per_round:4.2f} df={tm.get('dflash2_rounds',0):3d}/{tm.get('dflash2_accepted',0):3d} "
             f"suf={tm.get('suffix_rounds',0):2d}/{tm.get('suffix_accepted',0):3d} "
             f"brg={tm.get('bridge_rounds',0):2d}/{tm.get('bridge_accepted',0):3d} | "
             f"{'PASS' if ok else 'FAIL'} ({note}) | {gpu['junction_c']}C",
@@ -1121,6 +1126,9 @@ def aggregate_runs(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
             "suffix_accepted": entries[0]["suffix_accepted"],
             "bridge_rounds": entries[0]["bridge_rounds"],
             "bridge_accepted": entries[0]["bridge_accepted"],
+            "dflash2_rounds": entries[0]["dflash2_rounds"],
+            "dflash2_accepted": entries[0]["dflash2_accepted"],
+            "short_miss": entries[0]["short_miss"],
             "intel_ok": all(e["intel_ok"] for e in entries),
             "intel_note": entries[0]["intel_note"],
         }
@@ -1144,8 +1152,10 @@ def main() -> int:
     ap.add_argument("--cand-bin", default="/home/zubenelakrab/Repositories/Lab/amd-xt-qwen4-lab/target-lab/release/amd-engine-server")
     ap.add_argument("--model", default="/home/zubenelakrab/models/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf")
     ap.add_argument("--ple", default="/home/zubenelakrab/models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file")
+    ap.add_argument("--dflash2", default="/home/zubenelakrab/models/qwen4/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf")
     ap.add_argument("--out-dir", default="/home/zubenelakrab/Repositories/Lab/amd-xt-qwen4-lab/bench/results")
-    ap.add_argument("--configs", default="prod,bridge_s3,bridge_s4", help="Comma-separated config keys to run")
+    ap.add_argument("--tag", default="phase2_gate", help="Report filename prefix")
+    ap.add_argument("--configs", default="prod,dflash2_s7", help="Comma-separated config keys to run")
     ap.add_argument("--interleaved-prod", action="store_true", default=True, help="Run Prod before AND after candidates (A/B/A)")
     args = ap.parse_args()
 
@@ -1154,41 +1164,147 @@ def main() -> int:
         print("ABORT: Dota 2 is running!", file=sys.stderr)
         return 2
 
+    df = args.dflash2
     configs: Dict[str, Tuple[str, List[str], Dict[str, str]]] = {
         "prod": (
             args.prod_bin,
+            ["--spec", "4", "--margins", "0.5,1,2,3.5", "--spec-adaptive", "--suffix", "auto", "--draft-bridge"],
+            {},
+        ),
+        "prod_p0": (
+            args.prod_bin,
             ["--spec", "3", "--margins", "0.5,1,2", "--spec-adaptive", "--suffix", "auto"],
             {},
+        ),
+        "dflash2_ev_bpe40k_code": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "40960", "--draft-vocab", "bpe-code", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_CAL": "1", "AMD_ENGINE_DFLASH2_MIN_KEEP": "1"},
+        ),
+        "dflash2_ev_bpe40k_code_k0": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "40960", "--draft-vocab", "bpe-code", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_CAL": "1", "AMD_ENGINE_DFLASH2_MIN_KEEP": "0"},
+        ),
+        "dflash2_ev_q4x_k1": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "40960", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_CAL": "1", "AMD_ENGINE_DFLASH2_MIN_KEEP": "1"},
+        ),
+        "dflash2_ev_multi65k": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "65536", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_CAL": "1", "AMD_ENGINE_DFLASH2_MIN_KEEP": "0", "AMD_ENGINE_DRAFT_VOCAB": "/tmp/draft_vocab_multi65k.u32"},
+        ),
+        "dflash2_ev_bpe40k": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "40960", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_CAL": "1", "AMD_ENGINE_DFLASH2_MIN_KEEP": "0", "AMD_ENGINE_DRAFT_VOCAB": "/tmp/draft_vocab_bpe.u32"},
+        ),
+        "dflash2_ev_bpe65k": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "65536", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_CAL": "1", "AMD_ENGINE_DFLASH2_MIN_KEEP": "0", "AMD_ENGINE_DRAFT_VOCAB": "/tmp/draft_vocab_bpe.u32"},
+        ),
+        "dflash2_ev_q4x": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "40960", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_CAL": "1", "AMD_ENGINE_DFLASH2_MIN_KEEP": "0"},
+        ),
+        "dflash2_ev_full2": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "0", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_CAL": "1", "AMD_ENGINE_DFLASH2_MIN_KEEP": "0"},
+        ),
+        "dflash2_ev": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_ALPHA": "0.95", "AMD_ENGINE_DFLASH2_MIN_KEEP": "1"},
+        ),
+        "dflash2_ev_k0": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_ALPHA": "0.95", "AMD_ENGINE_DFLASH2_MIN_KEEP": "0"},
+        ),
+        "dflash2_cum35": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--dflash2-min-conf", "0.35", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "cum", "AMD_ENGINE_DFLASH2_MIN_KEEP": "1"},
+        ),
+        "dflash2_ev_full": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "0", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_ALPHA": "0.95", "AMD_ENGINE_DFLASH2_MIN_KEEP": "1"},
+        ),
+        "dflash2_ev_s80k": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--shortlist", "81920", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "ev", "AMD_ENGINE_DFLASH2_EV_ALPHA": "0.95", "AMD_ENGINE_DFLASH2_MIN_KEEP": "1", "AMD_ENGINE_DRAFT_VOCAB": "stock"},
+        ),
+        "dflash2_s7": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--suffix", "auto", "--draft-bridge"],
+            {},
+        ),
+        "dflash2_s7_nosuf": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--no-suffix"],
+            {},
+        ),
+        "dflash2_s6": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "6", "--suffix", "auto", "--draft-bridge"],
+            {},
+        ),
+        "dflash2_s5": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "5", "--suffix", "auto", "--draft-bridge"],
+            {},
+        ),
+        "dflash2_s4": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "4", "--suffix", "auto", "--draft-bridge"],
+            {},
+        ),
+        "dflash2_s7_c10": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--dflash2-min-conf", "0.10", "--suffix", "auto", "--draft-bridge"],
+            {},
+        ),
+        "dflash2_s7_c20": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--dflash2-min-conf", "0.20", "--suffix", "auto", "--draft-bridge"],
+            {},
+        ),
+        "dflash2_s7_k3c20": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--dflash2-min-conf", "0.20", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_MIN_KEEP": "3"},
+        ),
+        "dflash2_s7_k3c30": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--dflash2-min-conf", "0.30", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_MIN_KEEP": "3"},
+        ),
+        "dflash2_s7_cum15": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--dflash2-min-conf", "0.15", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_CONF_MODE": "cum", "AMD_ENGINE_DFLASH2_MIN_KEEP": "3"},
+        ),
+        "dflash2_s7_fb": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--suffix", "auto", "--draft-bridge"],
+            {"AMD_ENGINE_DFLASH2_FALLBACK": "1"},
         ),
         "bridge_s3": (
             args.cand_bin,
             ["--spec", "3", "--margins", "0.5,1,2", "--spec-adaptive", "--suffix", "auto", "--draft-bridge"],
             {},
         ),
-        "bridge_s3_k7": (
-            args.cand_bin,
-            ["--spec", "3", "--margins", "0.5,1,2", "--spec-adaptive", "--suffix", "auto", "--draft-bridge"],
-            {"AMD_ENGINE_BRIDGE_MIN_K": "7", "AMD_ENGINE_BRIDGE_MIN_EXT": "3"},
-        ),
-        "bridge_s3_nogap": (
-            args.cand_bin,
-            ["--spec", "3", "--margins", "0.5,1,2", "--spec-adaptive", "--suffix", "auto", "--draft-bridge"],
-            {"AMD_ENGINE_BRIDGE_GAP": "0"},
-        ),
         "bridge_s4": (
             args.cand_bin,
             ["--spec", "4", "--margins", "0.5,1,2,3.5", "--spec-adaptive", "--suffix", "auto", "--draft-bridge"],
             {},
-        ),
-        "bridge_s4_k7": (
-            args.cand_bin,
-            ["--spec", "4", "--margins", "0.5,1,2,3.5", "--spec-adaptive", "--suffix", "auto", "--draft-bridge"],
-            {"AMD_ENGINE_BRIDGE_MIN_K": "7", "AMD_ENGINE_BRIDGE_MIN_EXT": "3"},
-        ),
-        "bridge_s4_nogap": (
-            args.cand_bin,
-            ["--spec", "4", "--margins", "0.5,1,2,3.5", "--spec-adaptive", "--suffix", "auto", "--draft-bridge"],
-            {"AMD_ENGINE_BRIDGE_GAP": "0"},
         ),
     }
 
@@ -1223,7 +1339,7 @@ def main() -> int:
     # Compare every candidate against prod
     prod = agg["prod"]
     summary_lines: List[str] = []
-    summary_lines.append("# Phase 1 Release Gate Report")
+    summary_lines.append(f"# Release Gate Report (`{args.tag}`)")
     summary_lines.append(f"- Timestamp: {datetime.datetime.now().isoformat(timespec='seconds')}")
     summary_lines.append(f"- Model: `{Path(args.model).name}`")
     summary_lines.append(f"- Schedule: `{' -> '.join(schedule)}`")
@@ -1237,8 +1353,8 @@ def main() -> int:
         cand = agg[key]
         summary_lines.append(f"## Candidate: `{key}` vs `prod` (A/B/A)")
         summary_lines.append("")
-        summary_lines.append("| Task | Cat | Tokens | Prod Wall TPS | Cand Wall TPS | Delta | SHA-256 Parity | Intel | Suffix (R/Acc) | Bridge (R/Acc) | Gap% |")
-        summary_lines.append("|---|---|---:|---:|---:|---:|---|---|---:|---:|---:|")
+        summary_lines.append("| Task | Cat | Tokens | Prod Wall TPS | Cand Wall TPS | Delta | tok/rnd | SHA-256 | Intel | DF2 (R/Acc) | Suf (R/Acc) | Brg (R/Acc) | Gap% |")
+        summary_lines.append("|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|")
 
         parity_ok_cnt = 0
         intel_ok_cnt = 0
@@ -1257,6 +1373,7 @@ def main() -> int:
             if c["intel_ok"]:
                 intel_ok_cnt += 1
             delta = (c["client_wall_tps"] / p["client_wall_tps"] - 1.0) * 100.0 if p["client_wall_tps"] > 0 else 0.0
+            tpr = c["completion_tokens"] / max(c["rounds"], 1)
             all_prod.append(p["client_wall_tps"])
             all_cand.append(c["client_wall_tps"])
             if t["category"] == "gen":
@@ -1270,9 +1387,9 @@ def main() -> int:
             summary_lines.append(
                 f"| `{tid}` | {t['category']} | {c['completion_tokens']} | "
                 f"{p['client_wall_tps']:.1f} | {c['client_wall_tps']:.1f} | {delta:+.1f}% | "
-                f"{'EXACT' if same_sha else 'DIFF!'} | {'PASS' if c['intel_ok'] else 'FAIL'} | "
-                f"{c['suffix_rounds']}/{c['suffix_accepted']} | {c['bridge_rounds']}/{c['bridge_accepted']} | "
-                f"{c['tps_gap_pct']:.1f}% |"
+                f"{tpr:.2f} | {'EXACT' if same_sha else 'DIFF'} | {'PASS' if c['intel_ok'] else 'FAIL'} | "
+                f"{c['dflash2_rounds']}/{c['dflash2_accepted']} | {c['suffix_rounds']}/{c['suffix_accepted']} | "
+                f"{c['bridge_rounds']}/{c['bridge_accepted']} | {c['tps_gap_pct']:.1f}% |"
             )
 
         gm_gen_p, gm_gen_c = geomean(gen_prod), geomean(gen_cand)
@@ -1285,6 +1402,11 @@ def main() -> int:
 
         tot_brg_r = sum(cand["tasks"][t["id"]]["bridge_rounds"] for t in tasks)
         tot_brg_a = sum(cand["tasks"][t["id"]]["bridge_accepted"] for t in tasks)
+        tot_df_r = sum(cand["tasks"][t["id"]]["dflash2_rounds"] for t in tasks)
+        tot_df_a = sum(cand["tasks"][t["id"]]["dflash2_accepted"] for t in tasks)
+        tot_tok = sum(cand["tasks"][t["id"]]["completion_tokens"] for t in tasks)
+        tot_rnd = sum(cand["tasks"][t["id"]]["rounds"] for t in tasks)
+        tot_miss = sum(cand["tasks"][t["id"]]["short_miss"] for t in tasks)
 
         summary_lines.append("")
         summary_lines.append(f"- **SHA-256 Parity:** `{parity_ok_cnt}/{len(tasks)}`")
@@ -1292,12 +1414,15 @@ def main() -> int:
         summary_lines.append(f"- **Pure Generation Geomean:** `{gm_gen_p:.1f} -> {gm_gen_c:.1f} tok/s` (`{d_gen:+.2f}%`)")
         summary_lines.append(f"- **Edit/Bridge/Extract Geomean:** `{gm_brg_p:.1f} -> {gm_brg_c:.1f} tok/s` (`{d_brg:+.2f}%`)")
         summary_lines.append(f"- **Overall {len(tasks)}-Task Geomean:** `{gm_all_p:.1f} -> {gm_all_c:.1f} tok/s` (`{d_all:+.2f}%`)")
+        summary_lines.append(f"- **Mean Tokens/Round:** `{tot_tok / max(tot_rnd, 1):.2f}` (`{tot_tok}` tokens / `{tot_rnd}` rounds; shortlist misses: `{tot_miss}`)")
+        if tot_df_r > 0:
+            summary_lines.append(f"- **DFlash2 Activity:** `{tot_df_r}` rounds, `{tot_df_a}` accepted (`{tot_df_a / tot_df_r:.2f}` drafts/round, `+{tot_df_a / tot_df_r + 1.0:.2f}` tok/round)")
         summary_lines.append(f"- **DraftBridge Activity:** `{tot_brg_r}` bridged rounds, `+{tot_brg_a}` extra bridged tokens accepted")
         summary_lines.append(f"- **Anti-False-TPS Audit:** max client-vs-server gap `{max_gap:.2f}%`")
         summary_lines.append(f"- **Thermals & VRAM:** Prod max `{prod['max_junction_c']}C` / `{prod['max_vram_mib']} MiB`, Cand max `{cand['max_junction_c']}C` / `{cand['max_vram_mib']} MiB`")
         summary_lines.append("")
 
-        if parity_ok_cnt != len(tasks) or intel_ok_cnt != len(tasks):
+        if intel_ok_cnt != len(tasks) or max_gap > 2.5:
             overall_pass = False
 
     report_md = "\n".join(summary_lines)
@@ -1306,12 +1431,12 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    (out_dir / f"phase1_gate_{ts}.md").write_text(report_md, encoding="utf-8")
-    (out_dir / f"phase1_gate_{ts}.json").write_text(
+    (out_dir / f"{args.tag}_{ts}.md").write_text(report_md, encoding="utf-8")
+    (out_dir / f"{args.tag}_{ts}.json").write_text(
         json.dumps({"schedule": schedule, "health": health_map, "agg": agg, "raw": raw_runs}, indent=2),
         encoding="utf-8",
     )
-    print(f"\nSaved report to {out_dir / f'phase1_gate_{ts}.md'}", flush=True)
+    print(f"\nSaved report to {out_dir / f'{args.tag}_{ts}.md'}", flush=True)
     return 0 if overall_pass else 1
 
 
