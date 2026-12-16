@@ -14,10 +14,18 @@ use super::*;
 const WARM: u32 = 24;
 /// MTP rounds between probes: one of them may draft past the cap to re-measure a cut position.
 const PROBE: u32 = 96;
-/// Moving acceptance under which a position stops being drafted.
+/// Moving acceptance under which a position inside the fast `W<=4` (`s256x4`) sweet spot stops being drafted.
 const LO: f32 = 0.10;
 /// Weight of one observation in the moving acceptance.
 const A: f32 = 0.125;
+/// Cost-aware cliff guard for draft positions `>= 3` (`W>=5`, past the RX 7900 XT `s256x4` &
+/// `attn_score_win` cliff): only unlock position `k >= 3` once unconditional average confirmed
+/// drafts per MTP round reaches `CLIFF_AVG_ACC` (separates high-predictability code/JSON/math/edits
+/// from hard prose where `W4` is strictly faster), and require `>= CLIFF_LO` survival on `k`.
+const CLIFF_POS: usize = 3;
+const CLIFF_WARM: u32 = 12;
+const CLIFF_AVG_ACC: f32 = 1.90;
+const CLIFF_LO: f32 = 0.45;
 
 /// What one generation has measured of its draft positions ([`Stats::adapt`]).
 #[derive(Default, Clone, Debug)]
@@ -26,6 +34,8 @@ pub struct Ctrl {
     rate: [f32; MAX_COLS - 1],
     /// Rounds that reached position i + 1 (drafted it, margin gate aside).
     seen: [u32; MAX_COLS - 1],
+    /// Unconditional EMA of confirmed MTP drafts per round (gates the `W4 -> W5` cliff).
+    avg_confirmed: f32,
     /// MTP rounds observed, for the probe cadence.
     rounds: u32,
 }
@@ -35,6 +45,7 @@ impl Ctrl {
     /// `confirmed` of them (the accept rule's own counts, [`Stats::drafted_at`] and `accepted_at`).
     pub(super) fn observe(&mut self, drafted: usize, confirmed: usize) {
         self.rounds = self.rounds.wrapping_add(1);
+        self.avg_confirmed += A * (confirmed as f32 - self.avg_confirmed);
         for (i, r) in self
             .rate
             .iter_mut()
@@ -50,13 +61,33 @@ impl Ctrl {
     pub(super) fn cap(&self, max: usize) -> usize {
         let n = max.min(MAX_COLS - 1);
         let mut k = 0;
-        while k < n && (self.seen[k] < WARM || self.rate[k] >= LO) {
+        // Positions 0..3 (W2..W4, inside the s256x4 sweet spot): optimistic warm-up, low cut floor.
+        let fast_n = n.min(CLIFF_POS);
+        while k < fast_n && (self.seen[k] < WARM || self.rate[k] >= LO) {
             k += 1;
         }
-        // A probe round tests the first position past the cap: one hit lifts it over LO and the
-        // position is drafted again from the next round on; a miss leaves it cut for another PROBE.
-        if k < n && self.rounds.is_multiple_of(PROBE) {
-            k += 1;
+        if k < fast_n {
+            // A probe round tests the first cut position inside W<=4.
+            if self.rounds.is_multiple_of(PROBE) {
+                k += 1;
+            }
+            return k;
+        }
+        // Positions >= 3 (W5+, crossing the s256x4 + FP16-pack cliff): cautious start; unlock only
+        // when unconditional average confirmed drafts/round is high (structured code/JSON/math/edits).
+        while k < n {
+            let hot = self.rounds >= CLIFF_WARM && self.avg_confirmed >= CLIFF_AVG_ACC;
+            if !hot {
+                break;
+            }
+            if self.seen[k] < 8 || self.rate[k] >= CLIFF_LO {
+                k += 1;
+            } else {
+                if self.rounds.is_multiple_of(PROBE) {
+                    k += 1;
+                }
+                break;
+            }
         }
         k
     }
@@ -139,5 +170,29 @@ mod tests {
         assert_eq!(c.cap(3), 2);
         c.observe(2, 1);
         assert_eq!(c.cap(3), 1);
+    }
+
+    #[test]
+    fn cliff_position_stays_capped_on_prose_and_unlocks_on_high_accept() {
+        let mut prose = Ctrl::default();
+        // Cold start for spec=4 stays at 3 (W4 sweet spot) until pos 2 proves high acceptance
+        assert_eq!(prose.cap(4), 3);
+        // Low-acceptance prose (~25% on pos 2): never pays W5 cliff!
+        for i in 0..120 {
+            prose.observe(3, if i % 4 == 0 { 3 } else { 1 });
+            assert_eq!(prose.cap(4), 3, "prose must stay on W4 at round {i}");
+        }
+
+        // High-acceptance structured code (~85% on pos 2): unlocks pos 3 after warm-up
+        let mut code = Ctrl::default();
+        for _ in 0..16 {
+            code.observe(3, 3);
+        }
+        assert_eq!(code.cap(4), 4, "high-accept code unlocks spec=4");
+        // If pos 3 itself turns out to miss (< 0.42), it cuts back to 3 cleanly
+        for _ in 0..16 {
+            code.observe(4, 3);
+        }
+        assert_eq!(code.cap(4), 3, "weak pos 3 cuts back to W4");
     }
 }

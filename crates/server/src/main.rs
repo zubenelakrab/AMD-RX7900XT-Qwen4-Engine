@@ -333,6 +333,40 @@ fn main() {
             p.call_depth = p.call_depth.map(|d| d.adaptive(true));
         }
     }
+    let draft_bridge = if a.iter().any(|x| x == "--no-draft-bridge") {
+        false
+    } else if a.iter().any(|x| x == "--draft-bridge") {
+        true
+    } else {
+        std::env::var("AMD_ENGINE_DRAFT_BRIDGE").as_deref() == Ok("1")
+    };
+    if draft_bridge {
+        if let Some(p) = opt.suffix.as_mut() {
+            let mut bp = engine::spec::suffix::BridgePolicy::DEFAULT;
+            if let Ok(v) = std::env::var("AMD_ENGINE_BRIDGE_MIN_K") {
+                if let Ok(k) = v.parse::<usize>() {
+                    if k >= engine::spec::suffix::KMIN {
+                        bp.min_k[engine::spec::suffix::Region::Answer as usize] = Some(k);
+                        bp.min_k[engine::spec::suffix::Region::Call as usize] = Some(k.min(6));
+                    }
+                }
+            }
+            if let Ok(v) = std::env::var("AMD_ENGINE_BRIDGE_MIN_EXT") {
+                if let Ok(m) = v.parse::<usize>() {
+                    if m >= 1 {
+                        bp.min_ext = m;
+                    }
+                }
+            }
+            if let Ok(v) = std::env::var("AMD_ENGINE_BRIDGE_GAP") {
+                bp.allow_gap = v != "0";
+            }
+            if let Ok(v) = std::env::var("AMD_ENGINE_BRIDGE_CORROBORATE") {
+                bp.corroborate = v != "0";
+            }
+            p.bridge = Some(bp);
+        }
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let loaded = Arc::new(AtomicBool::new(false));
     let mut app =
@@ -358,6 +392,13 @@ fn main() {
         "sparse_decode_wg": engine::attn::sparse_decode_wg(),
         "margins": opt.depth.margins(),
         "suffix": opt.suffix.map(|p| p.min_k),
+        "draft_bridge": opt.suffix.and_then(|p| p.bridge).map(|b| serde_json::json!({
+            "min_k": b.min_k,
+            "min_ext": b.min_ext,
+            "reject_cooldown": b.reject_cooldown,
+            "corroborate": b.corroborate,
+            "allow_gap": b.allow_gap,
+        })),
         "call_margins": opt.suffix.and_then(|p| p.call_depth).and_then(|d| d.margins()),
         "shortlist": opt.shortlist,
         "draft_vocab": opt.draft_vocab.as_ref().map(|v| v.label()).unwrap_or("stock"),

@@ -185,6 +185,7 @@ pub fn generate_in(
         p.track(suffix::Region::Answer, prompt)
     });
     let mut suffix_cooldown = 0u8;
+    let mut bridge_cooldown = 0u8;
     let mut history = (matches!(cfg.depth, Depth::Margins3(_))
         && std::env::var("AMD_ENGINE_ADAPT_MTP").as_deref() == Ok("1"))
         .then(depth::DraftHistory::default);
@@ -310,11 +311,11 @@ pub fn generate_in(
                 .propose_until(cap, kmin)
                 .filter(|p| pol.accept_proposal(region, p, cap, suffix_cooldown))
         });
-        let source = match proposal {
+        let mut source = match proposal {
             Some(_) => DraftSource::Suffix,
             None => DraftSource::Mtp,
         };
-        let match_k = proposal.as_ref().map_or(0, |p| p.k.min(u8::MAX as usize) as u8);
+        let mut match_k = proposal.as_ref().map_or(0, |p| p.k.min(u8::MAX as usize) as u8);
         let dpol = cfg.suffix.map_or(cfg.depth, |p| p.depth(region, cfg.depth));
         let mut cap = dpol.drafts().min(left - 1).min(room - 1);
         // Online EMA cap (Stats::adapt): stop asking for MTP drafts whose positions barely survive;
@@ -333,28 +334,87 @@ pub fn generate_in(
         gpu_us += tm.map_or(0.0, |t| t.total_us);
         let mut t = Instant::now();
         let mut mg = [0f32; MAX_COLS - 1];
-        let (mut drafts, drafted, n_margins, depth) = match proposal {
+        let mut mtp_verified = 0usize;
+        let (mut drafts, mut drafted, n_margins, mut verify_depth) = match proposal {
             Some(p) => {
                 let n = p.tokens.len();
                 st.suffix_rounds += 1;
                 (p.tokens, n, 0, n)
             }
             None => {
-                let drafts: Vec<u32> = d.iter().map(|o| o.token).collect();
-                drafts_log.push((pos0 as u32, drafts.clone()));
+                let raw_drafts: Vec<u32> = d.iter().map(|o| o.token).collect();
+                drafts_log.push((pos0 as u32, raw_drafts.clone()));
                 for (m, o) in mg.iter_mut().zip(&d) {
                     *m = o.margin;
                 }
                 // a doubtful draft is not worth its window column
-                (drafts, depth, d.len(), dpol.verify(&mg[..d.len()]))
+                let vlen = dpol.verify(&mg[..d.len()]);
+                mtp_verified = vlen;
+                (raw_drafts, depth, d.len(), vlen)
             }
         };
         let margins = &mg[..n_margins];
-        drafts.truncate(depth);
+        // Sanitize invalid token ids before DraftBridge sees them.
         if let Some(bad) = drafts.iter().position(|&tk| tk >= crate::sample::N_VOCAB) {
             eprintln!("engine: dropping invalid draft token {} at pos {pos0}", drafts[bad]);
             drafts.truncate(bad);
+            verify_depth = verify_depth.min(bad);
+            mtp_verified = mtp_verified.min(bad);
         }
+        // DraftBridge (arXiv:2612.23924): extend MTP drafts with a read-only suffix-index
+        // continuation into the remaining columns of the verify window (up to MAX_COLS - 1).
+        if source == DraftSource::Mtp {
+            let win_cap = (MAX_COLS - 1).min(left - 1).min(room - 1);
+            if let (Some(pol), Some(bp)) = (cfg.suffix, cfg.suffix.and_then(|p| p.bridge)) {
+                let valid_len = drafts.len();
+                if bridge_cooldown == 0 && valid_len > 0 && win_cap > verify_depth {
+                    let max_j = if bp.corroborate { valid_len } else { verify_depth };
+                    let mut bridged: Option<(usize, suffix::Proposal)> = None;
+                    for j in (1..=max_j).rev() {
+                        let room_ext = win_cap.saturating_sub(j);
+                        if room_ext < bp.min_ext {
+                            continue;
+                        }
+                        let vreg = pol.track(region, &drafts[..j]);
+                        let Some(kmin) = bp.min_k[vreg as usize] else {
+                            continue;
+                        };
+                        if let Some(p) =
+                            index.propose_bridged(&drafts[..j], room_ext, kmin, bp.allow_gap, np)
+                        {
+                            // Ensure net window expansion over what MTP would already verify
+                            // (`j + p.tokens.len() >= verify_depth + bp.min_ext`).
+                            let net_gain = (j + p.tokens.len()).saturating_sub(verify_depth);
+                            if p.k < kmin || net_gain < bp.min_ext {
+                                continue;
+                            }
+                            // If `j < verify_depth`, do not overwrite a high-margin intentional
+                            // MTP edit (`margin >= 3.5`) unless the context agrees with `drafts[j]`.
+                            if j < verify_depth {
+                                let agrees = p.tokens.first().copied() == Some(drafts[j]);
+                                let low_margin = j < margins.len() && margins[j] < 3.5;
+                                if !agrees && !(low_margin && p.k > kmin) {
+                                    continue;
+                                }
+                            }
+                            bridged = Some((j, p));
+                            break;
+                        }
+                    }
+                    if let Some((j, p)) = bridged {
+                        drafts.truncate(j);
+                        drafts.extend_from_slice(&p.tokens);
+                        verify_depth = drafts.len();
+                        drafted = verify_depth;
+                        mtp_verified = j;
+                        match_k = p.k.min(u8::MAX as usize) as u8;
+                        source = DraftSource::Bridge;
+                        st.bridge_rounds += 1;
+                    }
+                }
+            }
+        }
+        drafts.truncate(verify_depth);
         let depth = drafts.len();
         if let Some(f) = cfg.tamper.as_mut() {
             f(st.rounds, &mut drafts);
@@ -412,11 +472,21 @@ pub fn generate_in(
         for n in &mut st.accepted_at[..v.confirmed] {
             *n += 1;
         }
-        if cfg.depth.is_adaptive() && source == DraftSource::Mtp {
-            st.adapt.observe(v.taken.len().min(depth), v.confirmed);
+        if dpol.is_adaptive() {
+            match source {
+                DraftSource::Mtp => st.adapt.observe(v.taken.len().min(depth), v.confirmed),
+                DraftSource::Bridge => {
+                    st.adapt.observe(
+                        v.taken.len().min(mtp_verified),
+                        v.confirmed.min(mtp_verified),
+                    );
+                }
+                DraftSource::Suffix | DraftSource::None => {}
+            }
         }
         // the shortlist is still the one the drafts came from: the ring takes new tokens below
-        let short_miss = source == DraftSource::Mtp
+        let short_miss = (source == DraftSource::Mtp
+            || (source == DraftSource::Bridge && v.confirmed < mtp_verified))
             && v.rejected
                 .is_some_and(|tk| dec.in_shortlist(tk) == Some(false));
         st.short_miss += short_miss as usize;
@@ -436,8 +506,23 @@ pub fn generate_in(
             } else {
                 suffix_cooldown = 0;
             }
+            bridge_cooldown = bridge_cooldown.saturating_sub(1);
         } else {
             suffix_cooldown = suffix_cooldown.saturating_sub(1);
+            if source == DraftSource::Bridge {
+                let bridge_extra = v.confirmed.saturating_sub(mtp_verified);
+                st.bridge_accepted += bridge_extra;
+                if bridge_extra == 0 {
+                    bridge_cooldown = cfg
+                        .suffix
+                        .and_then(|p| p.bridge)
+                        .map_or(0, |b| b.reject_cooldown);
+                } else {
+                    bridge_cooldown = 0;
+                }
+            } else {
+                bridge_cooldown = bridge_cooldown.saturating_sub(1);
+            }
             if let Some(h) = &mut history {
                 h.observe(n_cols > 1);
             }

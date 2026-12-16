@@ -8,7 +8,7 @@ amd-engine-server: Qwen4-35B-A3B Vulkan compute engine (Radeon RX 7900 XT / XTX,
       [--device INDEX|NAME] [--list-devices] [--rx7900xt | --no-rx7900xt]
       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
       [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
-      [--suffix auto|hybrid[:K]|K | --no-suffix] [--shortlist 40960] [--draft-vocab stock|q4x-pl|FILE] [--prefix-cache-mb 0] [--prefill f16|dense|split]
+      [--suffix auto|hybrid[:K]|K | --no-suffix] [--draft-bridge | --no-draft-bridge] [--shortlist 40960] [--draft-vocab stock|q4x-pl|FILE] [--prefix-cache-mb 0] [--prefill f16|dense|split]
       [--round-log FILE]
 
 Model and endpoint
@@ -39,6 +39,8 @@ Generation (the defaults are the measured configuration)
   --call-margins A,B,C inside tool calls: 3 MTP drafts verified by these margins (0.5,1,2 with --suffix
                        auto); --no-call-margins: the --spec / --margins policy there too
   --suffix SPEC        prompt copying: auto, hybrid[:K] (long match + cooldown), K >= 3, or off
+  --draft-bridge       extend MTP drafts via the suffix index into the verify window (arXiv:2612.23924; 100% lossless)
+  --no-draft-bridge    disable DraftBridge even when AMD_ENGINE_DRAFT_BRIDGE=1
   --shortlist N        size of the draft vocabulary (40960)
   --draft-vocab SPEC   draft shortlist source: stock (default), q4x-pl, or .u32 file
   --prefix-cache-mb N  two-level VRAM+RAM prefix cache budget in MiB with system+tools pinning (0 = off)
@@ -54,6 +56,7 @@ Environment
   AMD_ENGINE_RX7900XT  1 = force RX 7900 XT 84-CU preset, 0 = disable auto-detection (unset = auto)
   AMD_ENGINE_DRAFT_VOCAB  draft shortlist source (see --draft-vocab; unset = stock)
   AMD_ENGINE_SUFFIX    default when --suffix and --no-suffix are absent (auto)
+  AMD_ENGINE_DRAFT_BRIDGE  1 = enable --draft-bridge MTP-to-suffix bridging (default off)
   AMD_ENGINE_ADAPT_MTP 1 = shorten gated MTP3 on low first-draft acceptance (default off)
   AMD_ENGINE_SPEC_ADAPTIVE  1 = enable --spec-adaptive online EMA depth cap (default off)
   AMD_ENGINE_CKPT_EVERY  prompt checkpoint interval in tokens (default 2048; CKPT_EVERY alias)
@@ -90,11 +93,13 @@ const VALUES: [&str; 20] = [
     "--device",
 ];
 /// Options without one.
-const FLAGS: [&str; 7] = [
+const FLAGS: [&str; 9] = [
     "--no-margins",
     "--no-suffix",
     "--no-call-margins",
     "--spec-adaptive",
+    "--draft-bridge",
+    "--no-draft-bridge",
     "--list-devices",
     "--rx7900xt",
     "--no-rx7900xt",

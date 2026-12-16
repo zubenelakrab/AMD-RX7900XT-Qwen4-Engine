@@ -24,6 +24,8 @@ pub enum Depth {
     Margins3A([f32; 3]),
     /// General `k` drafts (2 ..= `MAX_COLS - 1`) gated by per-draft logit margins.
     MarginsN(usize, [f32; MAX_COLS - 1]),
+    /// [`Depth::MarginsN`] with the online cap of [`Ctrl`].
+    MarginsNA(usize, [f32; MAX_COLS - 1]),
 }
 
 impl Depth {
@@ -59,7 +61,7 @@ impl Depth {
             Depth::Fixed(n) => n,
             Depth::Margins(_) | Depth::MarginsA(_) => 2,
             Depth::Margins3(_) | Depth::Margins3A(_) => 3,
-            Depth::MarginsN(k, _) => k,
+            Depth::MarginsN(k, _) | Depth::MarginsNA(k, _) => k,
         }
     }
 
@@ -68,7 +70,7 @@ impl Depth {
         match self {
             Depth::Margins(m) | Depth::MarginsA(m) => Some(m.to_vec()),
             Depth::Margins3(m) | Depth::Margins3A(m) => Some(m.to_vec()),
-            Depth::MarginsN(k, m) => Some(m[..k].to_vec()),
+            Depth::MarginsN(k, m) | Depth::MarginsNA(k, m) => Some(m[..k].to_vec()),
             _ => None,
         }
     }
@@ -79,15 +81,20 @@ impl Depth {
         match (self, on) {
             (Depth::Margins(m), true) => Depth::MarginsA(m),
             (Depth::Margins3(m), true) => Depth::Margins3A(m),
+            (Depth::MarginsN(k, m), true) => Depth::MarginsNA(k, m),
             (Depth::MarginsA(m), false) => Depth::Margins(m),
             (Depth::Margins3A(m), false) => Depth::Margins3(m),
+            (Depth::MarginsNA(k, m), false) => Depth::MarginsN(k, m),
             (d, _) => d,
         }
     }
 
     /// Whether the online cap decides how deep a round drafts on top of the margins.
     pub fn is_adaptive(self) -> bool {
-        matches!(self, Depth::MarginsA(_) | Depth::Margins3A(_))
+        matches!(
+            self,
+            Depth::MarginsA(_) | Depth::Margins3A(_) | Depth::MarginsNA(_, _)
+        )
     }
 
     /// Drafts of this round to verify, given the margins of the drafts made (as many as were made:
@@ -96,7 +103,7 @@ impl Depth {
         let t: &[f32] = match &self {
             Depth::Margins(t) | Depth::MarginsA(t) => t,
             Depth::Margins3(t) | Depth::Margins3A(t) => t,
-            Depth::MarginsN(k, t) => &t[..*k],
+            Depth::MarginsN(k, t) | Depth::MarginsNA(k, t) => &t[..*k],
             _ => return margins.len(),
         };
         // draft j (j ≥ 1) is verified while the margins of drafts 0 ..= j all reach their thresholds
@@ -210,5 +217,19 @@ mod tests {
                 assert_eq!(m.verify(&[a, b]), m3.verify(&[a, b]));
             }
         }
+        // general N-draft margins + adaptive wrapping
+        let m4 = Depth::from_parts(4, Some(&[0.5, 1.0, 2.0, 3.0]));
+        assert_eq!(m4.drafts(), 4);
+        assert!(!m4.is_adaptive());
+        assert_eq!(m4.margins(), Some(vec![0.5, 1.0, 2.0, 3.0]));
+        assert_eq!(m4.verify(&[0.5, 1.0, 2.0, 3.0]), 4);
+        assert_eq!(m4.verify(&[0.5, 1.0, 2.0, 2.9]), 3);
+        let m4a = m4.adaptive(true);
+        assert!(m4a.is_adaptive());
+        assert_eq!(m4a.drafts(), 4);
+        assert_eq!(m4a.margins(), Some(vec![0.5, 1.0, 2.0, 3.0]));
+        assert_eq!(m4a.verify(&[0.5, 1.0, 2.0, 3.0]), 4);
+        assert_eq!(m4a.verify(&[0.5, 1.0, 1.9, 9.0]), 2);
+        assert_eq!(m4a.adaptive(false), m4);
     }
 }

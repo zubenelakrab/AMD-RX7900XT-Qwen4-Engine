@@ -77,6 +77,11 @@ pub struct GenStats {
     /// Drafts offered to the trunk / confirmed by it.
     pub draft_n: usize,
     pub draft_n_accepted: usize,
+    /// Rounds sourced from the suffix index / DraftBridge and their accepted tokens.
+    pub suffix_rounds: usize,
+    pub suffix_accepted: usize,
+    pub bridge_rounds: usize,
+    pub bridge_accepted: usize,
     /// An end-of-generation token ended it.
     pub eog: bool,
     /// The model was loaded for this request: seconds.
