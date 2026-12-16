@@ -340,6 +340,14 @@ pub(super) struct Prefill {
     img_on: bool,
 }
 
+impl Prefill {
+    /// Exposes prefill WMMA GEMM and idle scratch regions (`wbig`, `fam`, `fam_bytes`, `exact`)
+    /// for accelerating DFlash2 checkpoint ring rebuilds without allocating extra VRAM.
+    pub(super) fn df_gemm_scratch(&self) -> (&Gemm, u64, u64, u64, bool) {
+        (&self.gemm, self.a.wbig, self.a.fam, self.a.fam_bytes, self.exact)
+    }
+}
+
 /// Kernels of the two-product expert GEMMs.
 struct ExpInt {
     /// Q4_K (down): integers per super-block and a min term (`inc/gemm_expi.glsl`).

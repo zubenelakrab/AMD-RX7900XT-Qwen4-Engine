@@ -23,8 +23,10 @@ pub(super) fn resume(
     let same = common(prompt, &sess.seq[..sess.fed]).min(np - 1);
     let r_live = if sess.spec != spec {
         0
-    } else if sess.fed > 0 && sess.fed <= same {
+    } else if sess.fed > 0 && sess.fed <= same && (!spec || sess.end_mtp) {
         sess.fed
+    } else if spec {
+        dec.checkpoint_at_mtp(same as u32).map_or(0, |c| c as usize)
     } else {
         dec.checkpoint_at(same as u32).map_or(0, |c| c as usize)
     };
@@ -35,7 +37,12 @@ pub(super) fn resume(
         .filter(|s| s.spec == spec)
         .filter_map(|s| {
             let c = common(prompt, &s.seq).min(np - 1) as u32;
-            s.p.checkpoint_at(c).map(|r| (r as usize, s.used))
+            let ck = if spec {
+                s.p.checkpoint_at_mtp(c)
+            } else {
+                s.p.checkpoint_at(c)
+            };
+            ck.map(|r| (r as usize, s.used))
         })
         .max()
         .filter(|&(r, _)| r >= r_live + SWAP_MIN);
@@ -49,7 +56,12 @@ pub(super) fn resume(
         if plen < pc.pin_min_tokens || plen >= np || prompt[..plen] != pin.seq[..] {
             return None;
         }
-        if pin.p.checkpoint_at(plen as u32) != Some(plen as u32) {
+        let pin_ck = if spec {
+            pin.p.checkpoint_at_mtp(plen as u32)
+        } else {
+            pin.p.checkpoint_at(plen as u32)
+        };
+        if pin_ck != Some(plen as u32) {
             return None;
         }
         if plen >= r_live + pc.pin_min_tokens && best.map_or(true, |(r, _)| plen > r) {
@@ -79,28 +91,37 @@ pub(super) fn resume(
     let t_swap = Instant::now();
     let leaves = sess.fed > 0 && same + 1 < sess.np && sess.fed >= r_live + SWAP_MIN;
     if park > 0 && (leaves || ((best.is_some() || pinned_resume.is_some()) && sess.fed >= SWAP_MIN)) {
-        let fed = sess.fed as u32;
-        checkpoint(
-            dec,
-            st,
-            sess.fed,
-            sess.spec.then(|| sess.seq[sess.fed]),
-            r_live,
-        )?;
+        let park_fed = if sess.spec && !sess.end_mtp {
+            dec.checkpoint_at_mtp(sess.fed as u32).unwrap_or(0)
+        } else {
+            let fed = sess.fed as u32;
+            checkpoint(
+                dec,
+                st,
+                sess.fed,
+                sess.spec.then(|| sess.seq[sess.fed]),
+                r_live,
+            )?;
+            if dec.checkpoint_at(fed) == Some(fed) {
+                fed
+            } else {
+                0
+            }
+        };
         let keep = best.map(|(_, used)| used);
-        if dec.checkpoint_at(fed) == Some(fed) && sess.make_room(dec, park, fed, keep, stays) {
+        if park_fed >= SWAP_MIN as u32 && sess.make_room(dec, park, park_fed, keep, stays) {
             // the sequence that comes back whole below: a handed-over one gives its host blocks
             // at once
             let next = (sess.shelf.iter_mut())
                 .find(|s| Some(s.used) == keep && !stays)
                 .map(|s| &mut s.p);
-            match dec.park_for(fed, next) {
+            match dec.park_for(park_fed, next) {
                 Ok(p) => {
                     sess.clock += 1;
                     sess.shelf.push(Shelved {
-                        seq: sess.seq[..sess.fed].to_vec(),
+                        seq: sess.seq[..park_fed as usize].to_vec(),
                         spec: sess.spec,
-                        np: sess.np,
+                        np: sess.np.min(park_fed as usize + 1),
                         p,
                         used: sess.clock,
                     });

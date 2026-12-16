@@ -361,7 +361,7 @@ fn serve(
         };
         let cells = tower::cells(&req.images, &rows);
         let eff_depth = if opt.dflash2.is_some() && !dec.has_dflash2() {
-            spec::Depth::SERVING
+            spec::Depth::SERVING_MTP4
         } else {
             opt.depth
         };

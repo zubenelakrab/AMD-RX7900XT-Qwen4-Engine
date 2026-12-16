@@ -31,6 +31,9 @@ pub enum Depth {
 impl Depth {
     /// The serving default (B7: best on every workload at today's costs).
     pub const SERVING: Depth = Depth::Margins([0.5, 1.0]);
+    /// Phase 1 RX 7900 XT adaptive 4-draft MTP serving policy (`--spec 4 --margins 0.5,1,2,3.5 --spec-adaptive`),
+    /// used when hybrid DFlash2 routes a turn to native MTP or when DFlash2 falls back due to VRAM budget.
+    pub const SERVING_MTP4: Depth = Depth::MarginsNA(4, [0.5, 1.0, 2.0, 3.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     /// What runs when a policy cannot be used: two drafts, both verified.
     pub const FALLBACK: Depth = Depth::Fixed(2);
 

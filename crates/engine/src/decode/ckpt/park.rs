@@ -430,11 +430,7 @@ impl<'g> Decoder<'g> {
         self.h_src = h_src;
         self.mtp_pos = mtp_pos;
         self.df_pending = None;
-        if let Some(df) = self.dflash2.as_mut() {
-            df.first = df_first;
-            df.valid = df_valid;
-            df.rebuild_from_ctx(self.gpu, &self.k.mv)?;
-        }
+        self.dflash2_restore_ctx(df_first, df_valid)?;
         Ok(())
     }
 

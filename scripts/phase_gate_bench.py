@@ -1296,6 +1296,16 @@ def main() -> int:
             ["--dflash2", df, "--spec", "7", "--suffix", "auto", "--draft-bridge"],
             {"AMD_ENGINE_DFLASH2_FALLBACK": "1"},
         ),
+        "dflash2_v2_hybrid": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--suffix", "auto", "--draft-bridge", "--shortlist", "40960"],
+            {"AMD_ENGINE_DRAFT_VOCAB": "bpe-code"},
+        ),
+        "dflash2_v2_pure": (
+            args.cand_bin,
+            ["--dflash2", df, "--spec", "7", "--suffix", "auto", "--draft-bridge", "--shortlist", "40960"],
+            {"AMD_ENGINE_DRAFT_VOCAB": "bpe-code", "AMD_ENGINE_DFLASH2_HYBRID": "0"},
+        ),
         "bridge_s3": (
             args.cand_bin,
             ["--spec", "3", "--margins", "0.5,1,2", "--spec-adaptive", "--suffix", "auto", "--draft-bridge"],

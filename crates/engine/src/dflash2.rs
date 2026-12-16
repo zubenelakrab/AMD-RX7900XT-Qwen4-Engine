@@ -13,6 +13,7 @@
 //!   batched Top-16 selection, and low-rank (rank=256) sequential path selector over Q4_K codebooks.
 
 use crate::decode::MAX_COLS;
+use crate::gemm::{self, Gemm};
 use crate::matvec::{Batch, MatVec};
 use crate::sample::{KEEP, N_VOCAB, groups as vocab_groups};
 use gguf::{GgmlType, GgufFile, Value};
@@ -694,15 +695,20 @@ impl<'g> Dflash2<'g> {
         );
     }
 
-    /// Records target `hc_mixed` feature capture (F16) for the tail of a prefill chunk (`nr` real tokens).
+    /// Records target `hc_mixed` feature capture (F16) for the last `take` tokens of a prefill chunk
+    /// (`nr` real tokens). No-op when `take == 0`.
     pub fn record_capture_prefill(
         &self,
         r: &mut Recorder<'_>,
         src_mixed: u64,
         nr: u32,
+        take: u32,
         slot: u32,
     ) {
-        let take = nr.min(RING_ROWS);
+        let take = take.min(nr).min(RING_ROWS);
+        if take == 0 {
+            return;
+        }
         let src_off = nr - take;
         r.dispatch(
             &self.k.cap_f16,
@@ -717,7 +723,7 @@ impl<'g> Dflash2<'g> {
     }
 
     /// Advances `(first, valid)` tracking when injecting `n` committed rows at `pos0`.
-    fn advance_window(&mut self, pos0: u32, n: u32) {
+    pub(crate) fn advance_window(&mut self, pos0: u32, n: u32) {
         if n == 0 {
             return;
         }
@@ -868,20 +874,119 @@ impl<'g> Dflash2<'g> {
         Ok(())
     }
 
-    /// Injects the captured tail of a prefill chunk (`nr` real tokens starting at `pos0`) from F16 `pf_feats`.
-    pub fn inject_prefill(
-        &mut self,
-        gpu: &Gpu,
+    /// Encodes `take` F32 context rows at `c_rows` (`[take][2048]`) into all 5 layers' `k_ring`/`v_ring`
+    /// via parallel RDNA3 WMMA GEMMs using prefill scratch (`wbig` + `work[..work_bytes]`).
+    #[allow(clippy::too_many_arguments)]
+    fn record_kv_store_gemm(
+        &self,
+        r: &mut Recorder<'_>,
+        gemm: &Gemm,
+        wbig: u64,
+        work: u64,
+        work_bytes: u64,
+        c_rows: u64,
+        take: u32,
+        pos0: u32,
+    ) {
+        let kv_dim = KV_HEADS * HEAD_DIM;
+        let ws = if gemm.split { 2u64 } else { 1 };
+        let w_step = gemm.w_scratch(kv_dim, EMBD).next_multiple_of(256);
+        let pad_take = gemm::pad(take);
+        let c16_bytes = gemm::x_bytes(take, EMBD).next_multiple_of(256);
+        let kv_row_bytes = (pad_take as u64 * kv_dim as u64 * 4).next_multiple_of(256);
+        let need_work = c16_bytes * ws + 2 * N_LAYERS as u64 * kv_row_bytes;
+        assert!(
+            need_work <= work_bytes,
+            "dflash2 kv_store_gemm scratch {need_work} > {work_bytes}"
+        );
+
+        let c16 = work;
+        let c16_lo = if gemm.split { c16 + c16_bytes } else { 0 };
+        let kv_base = work + c16_bytes * ws;
+
+        // Pack context rows + decode all 10 K/V projection matrices in parallel.
+        gemm.record_pack(r, c_rows, EMBD, EMBD, take, c16, c16_lo);
+        for (l, lw) in self.layers.iter().enumerate() {
+            let wk_dst = wbig + (2 * l) as u64 * w_step;
+            let wv_dst = wbig + (2 * l + 1) as u64 * w_step;
+            gemm.record_decode(r, lw.wk.ty, lw.wk.addr, EMBD, kv_dim, wk_dst);
+            gemm.record_decode(r, lw.wv.ty, lw.wv.addr, EMBD, kv_dim, wv_dst);
+        }
+        r.barrier();
+
+        // Run all 10 WMMA GEMMs in parallel.
+        for l in 0..N_LAYERS {
+            let wk_dst = wbig + (2 * l) as u64 * w_step;
+            let wv_dst = wbig + (2 * l + 1) as u64 * w_step;
+            let k_out = kv_base + (2 * l) as u64 * kv_row_bytes;
+            let v_out = kv_base + (2 * l + 1) as u64 * kv_row_bytes;
+            gemm.record_mul(r, wk_dst, kv_dim, EMBD, c16, c16_lo, take, k_out, kv_dim);
+            gemm.record_mul(r, wv_dst, kv_dim, EMBD, c16, c16_lo, take, v_out, kv_dim);
+        }
+        r.barrier();
+
+        // K RMSNorm + f64 RoPE + F16 ring store across all 5 layers in parallel.
+        for (l, lw) in self.layers.iter().enumerate() {
+            let k_src = kv_base + (2 * l) as u64 * kv_row_bytes;
+            let v_src = kv_base + (2 * l + 1) as u64 * kv_row_bytes;
+            r.dispatch(
+                &self.k.kv_store,
+                [take, KV_HEADS, 1],
+                &KvStoreArgs {
+                    kraw: k_src,
+                    vraw: v_src,
+                    knorm: lw.k_norm,
+                    kring: self.k_ring[l],
+                    vring: self.v_ring[l],
+                    pos_buf: 0,
+                    pos0,
+                    cap: RING_ROWS,
+                    theta: self.theta,
+                    eps: self.eps,
+                },
+            );
+        }
+        r.barrier();
+    }
+
+    /// Records encoding `take` captured F16 prefill feature rows (ending at `pos0 + nr`) inside the
+    /// prefill command buffer, using RDNA3 WMMA GEMM (`pf.gemm`) when `take > INJECT_CHUNK` and
+    /// `!exact`, or the decode `MatVec` slice path otherwise. Reuses `pf.a.wbig` and `pf.a.fam`
+    /// (zero extra VRAM, zero extra Vulkan submission).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_inject_prefill_gemm(
+        &self,
+        r: &mut Recorder<'_>,
+        gemm: &Gemm,
         mv: &MatVec,
+        wbig: u64,
+        fam: u64,
+        fam_bytes: u64,
         pos0: u32,
         nr: u32,
-    ) -> Result<()> {
-        if nr == 0 {
-            return Ok(());
+        take: u32,
+        exact: bool,
+    ) {
+        let take = take.min(nr).min(RING_ROWS);
+        if take == 0 {
+            return;
         }
-        let take = nr.min(RING_ROWS);
         let start_pos = pos0 + (nr - take);
-        gpu.once(|r| {
+        let ws = if gemm.split { 2u64 } else { 1 };
+        let c_norm_bytes = (take as u64 * EMBD as u64 * 4).next_multiple_of(256);
+        let kv_dim = KV_HEADS * HEAD_DIM;
+        let pad_take = gemm::pad(take);
+        let phase_b_need = gemm::x_bytes(take, EMBD).next_multiple_of(256) * ws
+            + 2 * N_LAYERS as u64 * (pad_take as u64 * kv_dim as u64 * 4).next_multiple_of(256);
+        // Minimum Phase A tile (64 tokens): x32 + x16*ws + c_out
+        let tile64_need = (64u64 * FEAT_DIM as u64 * 4).next_multiple_of(256)
+            + gemm::x_bytes(64, FEAT_DIM).next_multiple_of(256) * ws
+            + (64u64 * EMBD as u64 * 4).next_multiple_of(256);
+        let use_gemm = !exact
+            && take > INJECT_CHUNK
+            && c_norm_bytes + phase_b_need.max(tile64_need) <= fam_bytes;
+
+        if !use_gemm {
             let mut done = 0u32;
             while done < take {
                 let m = (take - done).min(INJECT_CHUNK);
@@ -899,12 +1004,147 @@ impl<'g> Dflash2<'g> {
                 self.record_inject_slice(r, mv, self.s.inj_f, m, 0, start_pos + done);
                 done += m;
             }
-        })?;
-        self.advance_window(start_pos, take);
-        Ok(())
+            return;
+        }
+
+        let c_norm_all = fam;
+        let work = fam + c_norm_bytes;
+        let work_bytes = fam_bytes - c_norm_bytes;
+        // Bytes per padded token in Phase A: x32 (40 KiB) + x16*ws (20*ws KiB) + c_out (8 KiB)
+        let per_tok_a = FEAT_DIM as u64 * 4 + FEAT_DIM as u64 * 2 * ws + EMBD as u64 * 4;
+        let max_tile = (((work_bytes.saturating_sub(1024)) / per_tok_a) as u32 & !63u32)
+            .clamp(64, take.next_multiple_of(64));
+
+        // Phase A: decode `fc.weight` ONCE into `wbig`, project all `take` rows -> `c_norm_all` + `ctx_ring`.
+        let prev_corr = gemm.correction.replace(gemm::Correction::Both);
+        gemm.record_decode(r, self.fc.ty, self.fc.addr, FEAT_DIM, EMBD, wbig);
+
+        let mut done = 0u32;
+        while done < take {
+            let m = (take - done).min(max_tile);
+            let m_pad = gemm::pad(m);
+            let x32_bytes = (m as u64 * FEAT_DIM as u64 * 4).next_multiple_of(256);
+            let x16_bytes = gemm::x_bytes(m, FEAT_DIM).next_multiple_of(256);
+            let x32 = work;
+            let x16 = x32 + x32_bytes;
+            let x16_lo = if gemm.split { x16 + x16_bytes } else { 0 };
+            let c_out = x16 + x16_bytes * ws;
+            debug_assert!(
+                c_out + m_pad as u64 * EMBD as u64 * 4 <= fam + fam_bytes,
+                "dflash2 phase A scratch overflow"
+            );
+
+            r.dispatch(
+                &self.k.unpack_f16,
+                [FEAT_DIM / 256, m, 1],
+                &UnpackArgs {
+                    src: self.s.pf_feats,
+                    dst: x32,
+                    src_off: done,
+                    cols: FEAT_DIM,
+                },
+            );
+            r.barrier();
+            gemm.record_pack(r, x32, FEAT_DIM, FEAT_DIM, m, x16, x16_lo);
+            r.barrier();
+            gemm.record_mul(r, wbig, EMBD, FEAT_DIM, x16, x16_lo, m, c_out, EMBD);
+            r.barrier();
+            r.dispatch(
+                &self.k.rms,
+                [m, 1, 1],
+                &RmsArgs {
+                    x: c_out,
+                    w: self.enc_norm,
+                    outv: c_norm_all + done as u64 * EMBD as u64 * 4,
+                    ring: self.ctx_ring,
+                    pos_buf: 0,
+                    pos0: start_pos + done,
+                    ring_cap: RING_ROWS,
+                    eps: self.eps,
+                    pad: 0,
+                },
+            );
+            r.barrier();
+            done += m;
+        }
+
+        // Phase B: project `c_norm_all` into all 5 layers' `k_ring`/`v_ring` in parallel.
+        self.record_kv_store_gemm(r, gemm, wbig, work, work_bytes, c_norm_all, take, start_pos);
+        gemm.correction.set(prev_corr);
     }
 
-    /// Rebuilds per-layer F16 `k_ring`/`v_ring` from `ctx_ring` after a checkpoint restore.
+    /// Rebuilds per-layer F16 `k_ring`/`v_ring` from `ctx_ring` after a checkpoint restore,
+    /// accelerating with RDNA3 WMMA GEMM (`pf.gemm`) when prefill scratch is available.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_from_ctx_gemm(
+        &mut self,
+        gpu: &Gpu,
+        gemm: &Gemm,
+        mv: &MatVec,
+        wbig: u64,
+        fam: u64,
+        fam_bytes: u64,
+        exact: bool,
+    ) -> Result<()> {
+        let lo = self.first.max(self.valid.saturating_sub(WINDOW));
+        if lo >= self.valid {
+            return Ok(());
+        }
+        let total = self.valid - lo;
+        let ws = if gemm.split { 2u64 } else { 1 };
+        let kv_dim = KV_HEADS * HEAD_DIM;
+        let c_bytes = (total as u64 * EMBD as u64 * 4).next_multiple_of(256);
+        let pad_total = gemm::pad(total);
+        let phase_b_need = gemm::x_bytes(total, EMBD).next_multiple_of(256) * ws
+            + 2 * N_LAYERS as u64 * (pad_total as u64 * kv_dim as u64 * 4).next_multiple_of(256);
+        if exact || total <= INJECT_CHUNK || c_bytes + phase_b_need > fam_bytes {
+            return self.rebuild_from_ctx(gpu, mv);
+        }
+        let prev_corr = gemm.correction.replace(gemm::Correction::Both);
+        let res = gpu.once(|r| {
+            let c_all = fam;
+            let ring_off = lo % RING_ROWS;
+            let m1 = total.min(RING_ROWS - ring_off);
+            r.dispatch(
+                &self.k.unpack_f16,
+                [EMBD / 256, m1, 1],
+                &UnpackArgs {
+                    src: self.ctx_ring,
+                    dst: c_all,
+                    src_off: ring_off,
+                    cols: EMBD,
+                },
+            );
+            if m1 < total {
+                let m2 = total - m1;
+                r.dispatch(
+                    &self.k.unpack_f16,
+                    [EMBD / 256, m2, 1],
+                    &UnpackArgs {
+                        src: self.ctx_ring,
+                        dst: c_all + m1 as u64 * EMBD as u64 * 4,
+                        src_off: 0,
+                        cols: EMBD,
+                    },
+                );
+            }
+            r.barrier();
+            self.record_kv_store_gemm(
+                r,
+                gemm,
+                wbig,
+                fam + c_bytes,
+                fam_bytes - c_bytes,
+                c_all,
+                total,
+                lo,
+            );
+        });
+        gemm.correction.set(prev_corr);
+        res
+    }
+
+    /// Rebuilds per-layer F16 `k_ring`/`v_ring` from `ctx_ring` after a checkpoint restore (MatVec fallback).
     pub fn rebuild_from_ctx(&mut self, gpu: &Gpu, mv: &MatVec) -> Result<()> {
         let lo = self.first.max(self.valid.saturating_sub(WINDOW));
         if lo >= self.valid {

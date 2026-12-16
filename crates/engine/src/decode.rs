@@ -358,6 +358,12 @@ impl<'g> Decoder<'g> {
         Ok(())
     }
 
+    /// Drops any pending committed feature rows without injecting them (used during MTP-only turns
+    /// so no DFlash2 GPU work runs when MTP is the active drafter).
+    pub fn dflash2_drop_pending(&mut self) {
+        self.df_pending = None;
+    }
+
     /// Injects any pending committed step/window feature rows into DFlash2 before their capture
     /// buffer is overwritten or a checkpoint is taken.
     pub(super) fn dflash2_flush_pending(&mut self) -> Result<()> {

@@ -55,14 +55,280 @@ impl PrefixCacheConfig {
     }
 }
 
+/// Context-aware coupled linear latency model and per-position Bayesian confidence calibration
+/// for DFlash2 expected-value (EV) verify depth stopping across `0..=128K` context.
+///
+/// Models `verify_ms(k) = base_ms + slope_ms * k` (strictly monotone in `k`) so measuring any
+/// verify depth immediately updates all depths `0..=7` — avoiding the stale-bucket bug where
+/// unvisited high `k` buckets stayed frozen at 0K-context latencies during 32K–128K chats.
+#[derive(Clone, Debug)]
+pub(super) struct DflashEvState {
+    pub(super) initialized: bool,
+    pub(super) last_pos_k: f32,
+    pub(super) draft_ms: f32,
+    pub(super) base_ms: f32,
+    pub(super) slope_ms: f32,
+    pub(super) cal_pred: [f32; crate::dflash2::MAX_DRAFTS],
+    pub(super) cal_hits: [f32; crate::dflash2::MAX_DRAFTS],
+}
+
+impl Default for DflashEvState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            last_pos_k: 0.0,
+            draft_ms: 0.92,
+            base_ms: 5.10,
+            slope_ms: 0.88,
+            cal_pred: [4.0; crate::dflash2::MAX_DRAFTS],
+            cal_hits: [4.0 * 0.92; crate::dflash2::MAX_DRAFTS],
+        }
+    }
+}
+
+impl DflashEvState {
+    /// Initializes or smoothly adapts the linear latency curve and confidence calibration for a
+    /// new request starting at context position `pos0` with sampling temperature `temp`.
+    pub(super) fn prepare_for_request(&mut self, pos0: usize, temp: f32, alpha: f32) {
+        let pos_k = pos0 as f32 / 1024.0;
+        let prior_draft = if pos0 >= crate::dflash2::WINDOW as usize {
+            1.15
+        } else {
+            0.92
+        };
+        // Empirical RX 7900 XT (IQ3_XXS / 84-CU) linear context slope across 0K..128K.
+        let prior_base = (5.10 + 0.055 * pos_k).clamp(3.0, 50.0);
+        let prior_slope = (0.88 + 0.010 * pos_k).clamp(0.35, 5.0);
+        let eff_alpha = (alpha / (1.0 + 0.65 * temp.max(0.0))).clamp(0.42, 1.0);
+        if !self.initialized {
+            self.draft_ms = prior_draft;
+            self.base_ms = prior_base;
+            self.slope_ms = prior_slope;
+            self.cal_pred = [4.0; crate::dflash2::MAX_DRAFTS];
+            self.cal_hits = [4.0 * eff_alpha; crate::dflash2::MAX_DRAFTS];
+            self.last_pos_k = pos_k;
+            self.initialized = true;
+        } else {
+            let dk = pos_k - self.last_pos_k;
+            self.base_ms = (self.base_ms + 0.055 * dk).clamp(3.0, 50.0);
+            self.slope_ms = (self.slope_ms + 0.010 * dk).clamp(0.35, 5.0);
+            self.draft_ms = (0.65 * self.draft_ms + 0.35 * prior_draft).clamp(0.4, 10.0);
+            // Softly blend calibration toward prior so new turns stay warm yet adapt fast on topic shifts.
+            for j in 0..crate::dflash2::MAX_DRAFTS {
+                let p = self.cal_pred[j].min(8.0);
+                let h = self.cal_hits[j].min(p);
+                self.cal_pred[j] = 0.55 * p + 0.45 * 4.0;
+                self.cal_hits[j] = 0.55 * h + 0.45 * (4.0 * eff_alpha);
+            }
+            self.last_pos_k = pos_k;
+        }
+    }
+
+    #[inline]
+    pub(super) fn verify_ms(&self, k: usize) -> f32 {
+        self.base_ms + self.slope_ms * (k as f32)
+    }
+
+    /// Selects the verify depth `k` in `min_keep..=picks.len()` maximizing expected accepted tokens/ms.
+    pub(super) fn pick_depth(
+        &self,
+        picks: &[crate::dflash2::DflashPick],
+        min_keep: usize,
+        ev_cal: bool,
+        alpha: f32,
+    ) -> usize {
+        let mut best_k = min_keep.min(picks.len());
+        let mut best_rate = 0.0f32;
+        let mut exp_tok = 1.0f32;
+        let mut cum = 1.0f32;
+        if min_keep == 0 {
+            best_rate = 1.0 / (self.draft_ms + self.verify_ms(0));
+        }
+        for (j, o) in picks.iter().enumerate() {
+            let alpha_j = if ev_cal {
+                (self.cal_hits[j] / self.cal_pred[j].max(1e-3)).clamp(0.42, 1.0)
+            } else {
+                alpha
+            };
+            cum *= (o.conf * alpha_j).min(1.0);
+            exp_tok += cum;
+            let k = j + 1;
+            if k >= min_keep {
+                let rate = exp_tok / (self.draft_ms + self.verify_ms(k));
+                if rate > best_rate {
+                    best_rate = rate;
+                    best_k = k;
+                }
+            }
+        }
+        best_k
+    }
+
+    /// Updates `(draft_ms, base_ms, slope_ms)` via coupled normalized LMS and updates per-position
+    /// optional-stopping unbiased acceptance calibration.
+    pub(super) fn observe(
+        &mut self,
+        depth: usize,
+        draft_ms: f32,
+        verify_ms: f32,
+        accepted: usize,
+        margins: &[f32],
+        ev_cal: bool,
+    ) {
+        if draft_ms < 12.0 {
+            self.draft_ms = (0.85 * self.draft_ms + 0.15 * draft_ms).clamp(0.4, 10.0);
+        }
+        if verify_ms < 65.0 {
+            let kf = depth as f32;
+            let pred = self.verify_ms(depth);
+            let err = verify_ms - pred;
+            let sw = 0.25f32;
+            let norm = 1.0 + sw * kf * kf;
+            let lr = 0.20f32;
+            self.base_ms = (self.base_ms + lr * err / norm).clamp(3.0, 50.0);
+            self.slope_ms = (self.slope_ms + lr * err * sw * kf / norm).clamp(0.35, 5.0);
+        }
+        if ev_cal && depth > 0 {
+            let obs = (accepted + 1)
+                .min(depth)
+                .min(margins.len())
+                .min(crate::dflash2::MAX_DRAFTS);
+            for j in 0..obs {
+                let hit = if j < accepted { 1.0 } else { 0.0 };
+                self.cal_pred[j] = 0.90 * self.cal_pred[j] + margins[j];
+                self.cal_hits[j] = 0.90 * self.cal_hits[j] + hit;
+            }
+        }
+    }
+}
+
+/// Per-regime online throughput tracker for zero-overhead hybrid `DFlash2 <-> MTP` routing.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RegimeStats {
+    pub(super) df_tps: f32,
+    pub(super) df_acc: f32,
+    pub(super) df_turns: u32,
+    pub(super) mtp_tps: f32,
+    pub(super) mtp_acc: f32,
+    pub(super) mtp_turns: u32,
+    pub(super) turns_since_probe: u32,
+}
+
+/// 4-regime adaptive bandit routing each generation turn to either DFlash2 or native MTP (`Depth::SERVING`),
+/// stratified by `(deep_ctx, high_temp)` so DFlash2 wins on predictable code/math/JSON while native MTP
+/// protects high-temperature sampling, fine-tuned models (e.g. Huihui-Swift), and deep 32K–128K contexts.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DflashRouter {
+    pub(super) regimes: [RegimeStats; 4],
+}
+
+impl DflashRouter {
+    #[inline]
+    fn idx(np: usize, temp: f32, deep_ctx: usize, temp_thresh: f32) -> usize {
+        (usize::from(np >= deep_ctx) << 1) | usize::from(temp >= temp_thresh)
+    }
+
+    /// Returns `true` to use DFlash2 for this turn, or `false` to use native MTP (`Depth::SERVING`).
+    pub(super) fn choose(&self, np: usize, temp: f32, deep_ctx: usize, temp_thresh: f32) -> bool {
+        let r_idx = Self::idx(np, temp, deep_ctx, temp_thresh);
+        let st = self.regimes[r_idx];
+        if r_idx == 0 {
+            // Short context + low temperature: favor DFlash2 unless it underperforms on this model/workload.
+            if st.df_turns == 0 {
+                return true;
+            }
+            if st.mtp_turns == 0 {
+                return st.df_acc >= 1.85;
+            }
+            let prefer_df = st.df_tps >= st.mtp_tps * 0.99;
+            if st.turns_since_probe >= 12 {
+                !prefer_df
+            } else {
+                prefer_df
+            }
+        } else {
+            // Deep context (>= 16K) or stochastic sampling (temp >= 0.35): favor native MTP first
+            // (full 128K sparse KV visibility + fine-tune-matched MTP weights), probing DFlash2 when
+            // acceptance indicates predictable structure.
+            if st.mtp_turns == 0 {
+                return false;
+            }
+            if st.df_turns == 0 {
+                let high_temp = (r_idx & 1) != 0;
+                let probe_acc = if high_temp { 2.6 } else { 2.1 };
+                return st.mtp_acc >= probe_acc;
+            }
+            let prefer_df = st.df_tps >= st.mtp_tps * 1.02;
+            if st.turns_since_probe >= 16 {
+                !prefer_df
+            } else {
+                prefer_df
+            }
+        }
+    }
+
+    /// Records the measured throughput and draft acceptance of a completed turn.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe(
+        &mut self,
+        np: usize,
+        temp: f32,
+        deep_ctx: usize,
+        temp_thresh: f32,
+        used_df: bool,
+        gen_tokens: usize,
+        gen_s: f64,
+        rounds: usize,
+        accepted: usize,
+    ) {
+        if rounds < 4 || gen_s < 0.015 || gen_tokens < 8 {
+            return;
+        }
+        let r_idx = Self::idx(np, temp, deep_ctx, temp_thresh);
+        let st = &mut self.regimes[r_idx];
+        let tps = (gen_tokens as f64 / gen_s) as f32;
+        let acc = accepted as f32 / rounds as f32;
+        let was_probe = st.df_turns > 0
+            && st.mtp_turns > 0
+            && ((used_df && st.df_tps < st.mtp_tps) || (!used_df && st.mtp_tps < st.df_tps));
+        if used_df {
+            if st.df_turns == 0 {
+                st.df_tps = tps;
+                st.df_acc = acc;
+            } else {
+                st.df_tps = 0.65 * st.df_tps + 0.35 * tps;
+                st.df_acc = 0.65 * st.df_acc + 0.35 * acc;
+            }
+            st.df_turns += 1;
+        } else {
+            if st.mtp_turns == 0 {
+                st.mtp_tps = tps;
+                st.mtp_acc = acc;
+            } else {
+                st.mtp_tps = 0.65 * st.mtp_tps + 0.35 * tps;
+                st.mtp_acc = 0.65 * st.mtp_acc + 0.35 * acc;
+            }
+            st.mtp_turns += 1;
+        }
+        if was_probe {
+            st.turns_since_probe = 0;
+        } else if st.df_turns > 0 && st.mtp_turns > 0 {
+            st.turns_since_probe = st.turns_since_probe.saturating_add(1);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
     /// Every token of the last sequence with a known id.
     pub(super) seq: Vec<u32>,
     /// The decoder holds the state of `seq[..fed]`.
     pub(super) fed: usize,
-    /// The MTP cache was kept in step (speculation on).
+    /// The prompt checkpoints hold MTP cache state (speculation on).
     pub(super) spec: bool,
+    /// Whether the live sequence's very end (`seq[..fed]`) also has its MTP cache up to date
+    /// (`false` after a pure-DFlash2 generation turn whose prompt checkpoints still hold MTP).
+    pub(super) end_mtp: bool,
     /// Length of the last prompt.
     pub(super) np: usize,
     pub(super) shelf: Vec<Shelved>,
@@ -74,6 +340,10 @@ pub struct Session {
     pub(super) pinned: Option<Shelved>,
     /// Token length of the `system+tools` prefix boundary for the next `generate_in` call (`0` = off).
     pub(super) next_pin_prefix: usize,
+    /// Persisted context-aware coupled linear EV latency & calibration state for DFlash2.
+    pub(super) df_ev: DflashEvState,
+    /// Persisted 4-regime adaptive hybrid `DFlash2 <-> MTP` router.
+    pub(super) df_router: DflashRouter,
 }
 
 /// A sequence in host memory.
@@ -248,6 +518,7 @@ impl Session {
         self.seq.clear();
         self.fed = 0;
         self.np = 0;
+        self.end_mtp = false;
     }
 
     /// Moves the live sequence to host memory before a request that resets the decoder
@@ -256,18 +527,30 @@ impl Session {
     /// [`Session::clear`] either way, because after the reset the bookkeeping no longer matches
     /// what the decoder holds.
     pub fn park_live(&mut self, dec: &mut Decoder, limit: usize) -> bool {
-        let fed = self.fed;
+        let mut fed = self.fed;
         let mut st = Stats::default();
         if fed < SWAP_MIN {
             return false;
         }
-        // A parked sequence resumes at checkpoints only, so give its end one first.
-        let mtp_tok = self.spec.then(|| self.seq[fed]);
-        if checkpoint(dec, &mut st, fed, mtp_tok, fed).is_err() {
-            return false;
-        }
-        if dec.checkpoint_at(fed as u32) != Some(fed as u32) {
-            return false; // no host memory for the end checkpoint
+        if self.spec && !self.end_mtp {
+            // Pure-DFlash2 generation left `mtp_pos` at the prompt-end checkpoint: park up to
+            // the latest MTP-synced checkpoint instead of calling `dec.draft()` at `fed`.
+            let Some(sync_len) = dec.checkpoint_at_mtp(fed as u32) else {
+                return false;
+            };
+            fed = sync_len as usize;
+            if fed < SWAP_MIN {
+                return false;
+            }
+        } else {
+            // A parked sequence resumes at checkpoints only, so give its end one first.
+            let mtp_tok = self.spec.then(|| self.seq[fed]);
+            if checkpoint(dec, &mut st, fed, mtp_tok, fed).is_err() {
+                return false;
+            }
+            if dec.checkpoint_at(fed as u32) != Some(fed as u32) {
+                return false; // no host memory for the end checkpoint
+            }
         }
         if !self.make_room(dec, limit, fed as u32, None, false) {
             return false;
@@ -278,7 +561,7 @@ impl Session {
                 self.shelf.push(Shelved {
                     seq: self.seq[..fed].to_vec(),
                     spec: self.spec,
-                    np: self.np,
+                    np: self.np.min(fed + 1),
                     p,
                     used: self.clock,
                 });
@@ -520,5 +803,40 @@ mod tests {
         assert_eq!(pick_ckpt_victim(&slots, 4096, 0), Some(1));
         // Protecting pin_prefix=1024 skips idx1 and evicts idx0 instead
         assert_eq!(pick_ckpt_victim(&slots, 4096, 1024), Some(0));
+    }
+
+    #[test]
+    fn dflash_ev_coupled_linear_stays_monotone_at_long_ctx() {
+        let mut ev = DflashEvState::default();
+        ev.prepare_for_request(65536, 0.7, 0.92);
+        // Long context starts above 0K latency and strictly increasing in depth
+        assert!(ev.verify_ms(0) > 8.0);
+        for k in 0..crate::dflash2::MAX_DRAFTS {
+            assert!(ev.verify_ms(k + 1) > ev.verify_ms(k));
+        }
+        // Measuring a single depth=2 verify at 15ms raises BOTH k=2 and unvisited k=7 monotonically
+        let prev7 = ev.verify_ms(7);
+        ev.observe(2, 1.2, 15.0, 1, &[0.8, 0.5], true);
+        assert!(ev.verify_ms(7) > prev7);
+        for k in 0..crate::dflash2::MAX_DRAFTS {
+            assert!(ev.verify_ms(k + 1) > ev.verify_ms(k));
+        }
+    }
+
+    #[test]
+    fn dflash_router_protects_deep_ctx_and_high_temp_and_adapts() {
+        let mut rt = DflashRouter::default();
+        // Short + greedy starts on DFlash2
+        assert!(rt.choose(512, 0.0, 16384, 0.35));
+        // High temp or deep context starts on MTP
+        assert!(!rt.choose(512, 0.7, 16384, 0.35));
+        assert!(!rt.choose(49000, 0.0, 16384, 0.35));
+        assert!(!rt.choose(64000, 0.7, 16384, 0.35));
+        // On a deep deterministic coding chat where MTP gets high acceptance, turn 2 probes DFlash2
+        rt.observe(49000, 0.0, 16384, 0.35, false, 400, 1.4, 120, 280);
+        assert!(rt.choose(49000, 0.0, 16384, 0.35));
+        // If DFlash2 turns out slower than MTP (e.g. Huihui-Swift), router locks back to MTP
+        rt.observe(49000, 0.0, 16384, 0.35, true, 400, 1.6, 140, 260);
+        assert!(!rt.choose(49000, 0.0, 16384, 0.35));
     }
 }
